@@ -69,6 +69,8 @@ SANDBOX=1
 SET_MODEL=''
 SHOW_MODEL=0
 DANGEROUS=0
+AGENT_MODE=default
+SETTINGS_FILE=''
 ATTACHMENTS=()
 
 while [[ $# -gt 0 ]]; do
@@ -81,6 +83,7 @@ while [[ $# -gt 0 ]]; do
         --workdir|--cd) need_value "$1" "$(( $# - 1 ))"; WORKDIR="$2"; shift 2 ;;
         --timeout) need_value "$1" "$(( $# - 1 ))"; TIMEOUT="$2"; shift 2 ;;
         --print-timeout) need_value "$1" "$(( $# - 1 ))"; PRINT_TIMEOUT="$2"; shift 2 ;;
+        --agent-mode) need_value "$1" "$(( $# - 1 ))"; AGENT_MODE="$2"; shift 2 ;;
         --sandbox) SANDBOX=1; shift ;;
         --dangerously-skip-permissions) DANGEROUS=1; shift ;;
         --set-model) need_value "$1" "$(( $# - 1 ))"; SET_MODEL="$2"; shift 2 ;;
@@ -133,6 +136,8 @@ fi
     die 1 "Context file not found: $CONTEXT_FILE"
 [[ "$TIMEOUT" =~ ^[1-9][0-9]*$ ]] ||
     die 1 "--timeout must be a positive integer (got: '$TIMEOUT')."
+[[ "$AGENT_MODE" == default || "$AGENT_MODE" == accept-edits ]] ||
+    die 1 "--agent-mode must be 'default' or 'accept-edits' (got: '$AGENT_MODE')."
 if [[ -z "$PRINT_TIMEOUT" ]]; then PRINT_TIMEOUT="$TIMEOUT"; fi
 [[ "$PRINT_TIMEOUT" =~ ^[1-9][0-9]*$ ]] ||
     die 1 "--print-timeout must be a positive integer (got: '$PRINT_TIMEOUT')."
@@ -165,6 +170,7 @@ cleanup() {
     [[ -z "$ERR_FILE" ]] || rm -f "$ERR_FILE"
     [[ -z "$RESPONSE_FILE" ]] || rm -f "$RESPONSE_FILE"
     [[ -z "$RESULT_FILE" ]] || rm -f "$RESULT_FILE" "${RESULT_FILE}.raw" "${RESULT_FILE}.streamed" "${RESULT_FILE}.malformed" "${RESULT_FILE}.error"
+    [[ -z "$SETTINGS_FILE" ]] || rm -f "$SETTINGS_FILE"
     [[ -z "$MEDIA_DIR" ]] || rm -rf -- "$MEDIA_DIR"
     [[ -z "$OWNED_WORKDIR" ]] || rm -rf -- "$OWNED_WORKDIR"
 }
@@ -263,10 +269,21 @@ ARGS+=(--new-project --add-dir "$WORKDIR")
 [[ -z "$MEDIA_DIR" ]] || ARGS+=(--add-dir "$MEDIA_DIR")
 [[ -z "$MODEL" ]] || ARGS+=(--model "$MODEL")
 [[ "$SANDBOX" -eq 0 ]] || ARGS+=(--sandbox)
+# Agent Mode is pinned explicitly. "default" goes through a wrapper-owned settings file kept outside
+# the workdir (agy has no --mode value for it); "accept-edits" uses --mode.
+if [[ "$AGENT_MODE" == accept-edits ]]; then
+    ARGS+=(--mode accept-edits)
+else
+    SETTINGS_FILE="$(mktemp "${TMPDIR:-/tmp}/antigravity_settings.XXXXXX")" ||
+        die 1 'Unable to create temporary settings file.'
+    printf '%s' '{"agentMode":""}' >"$SETTINGS_FILE" ||
+        die 1 'Unable to write temporary settings file.'
+    ARGS+=(--settings "$SETTINGS_FILE")
+fi
 [[ "$DANGEROUS" -eq 0 ]] || ARGS+=(--dangerously-skip-permissions)
 [[ -z "$MODEL" ]] || printf 'MODEL: %s\n' "$MODEL" >&2
-printf 'ANTIGRAVITY: workdir=%s timeout=%ss sandbox=%s dangerous=%s\n' \
-    "$WORKDIR" "$TIMEOUT" "$SANDBOX" "$DANGEROUS" >&2
+printf 'ANTIGRAVITY: workdir=%s timeout=%ss sandbox=%s dangerous=%s agent_mode=%s\n' \
+    "$WORKDIR" "$TIMEOUT" "$SANDBOX" "$DANGEROUS" "$AGENT_MODE" >&2
 
 # Probe once whether the available `timeout`/`gtimeout` binary supports `-k`/`--kill-after`: GNU
 # coreutils does, some minimal builds (e.g. busybox) do not. When supported, a lingering child that

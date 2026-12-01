@@ -31,7 +31,7 @@ bash "<解決したscripts>/antigravity-implement.sh" --spec-file "/absolute/spe
 
 bashでは`--attachment`を必要な数だけ順序どおり反復する。
 
-wrapperはAntigravity CLIのboolean `--sandbox` を常に有効化する。sandboxへmode値を渡そうとしない。権限拡大や対話承認の自動化を行わない。
+wrapperはAntigravity CLIのboolean `--sandbox` を常に有効化する。sandboxへmode値を渡そうとしない。wrapperはAgent Modeを固定する。このスキルは helper 経由で `accept-edits`(ワークスペース内の読み書きのみ)を指定する。`-AgentMode` / `--agent-mode` は `default` と `accept-edits` のみ許可。ワークスペース外のファイルアクセスはagyの権限判定で拒否されるが、OSの一時ディレクトリ(`%TEMP%` 等)はagy側の扱いにより対象外。権限拡大や対話承認の自動化を行わない。
 
 ## 呼び出し元が回すループ（継続委任）
 

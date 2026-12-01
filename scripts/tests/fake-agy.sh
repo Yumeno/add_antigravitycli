@@ -4,6 +4,13 @@ set -euo pipefail
 : "${FAKE_AGY_STDIN:?FAKE_AGY_STDIN is required}"
 printf '%s\n' "$@" >"$FAKE_AGY_ARGV"
 cat >"$FAKE_AGY_STDIN"
+if [[ -n "${FAKE_AGY_SETTINGS_COPY:-}" ]]; then
+    prev=""
+    for arg in "$@"; do
+        if [[ "$prev" == "--settings" && -f "$arg" ]]; then cp -- "$arg" "$FAKE_AGY_SETTINGS_COPY"; fi
+        prev="$arg"
+    done
+fi
 if [[ -n "${FAKE_AGY_WRITE_FILE:-}" ]]; then
     printf '%s\n' "${FAKE_AGY_WRITE_CONTENT:-fake change}" >"$FAKE_AGY_WRITE_FILE"
 fi

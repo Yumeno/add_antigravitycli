@@ -33,7 +33,7 @@ bashでは`--attachment`を必要な数だけ順序どおり反復する。
 8. 依頼外変更、秘密情報、生成物、依存追加、危険なコマンド、テスト弱体化を検査し、変更ファイル、テスト結果、残課題を報告する。問題があっても無断で変更を破棄しない。
 9. 自分が作成した一時仕様ファイルだけを削除する。
 
-wrapperはAntigravity CLIのboolean `--sandbox` を常に有効化する。sandboxへmode値を渡そうとしない。
+wrapperはAntigravity CLIのboolean `--sandbox` を常に有効化する。sandboxへmode値を渡そうとしない。wrapperはAgent Modeを固定する。このスキルは helper 経由で `accept-edits`(ワークスペース内の読み書きのみ)を指定する。`-AgentMode` / `--agent-mode` は `default` と `accept-edits` のみ許可。ワークスペース外のファイルアクセスはagyの権限判定で拒否されるが、OSの一時ディレクトリ(`%TEMP%` 等)はagy側の扱いにより対象外。
 
 ## 画像アセットの生成・編集
 

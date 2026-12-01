@@ -288,7 +288,7 @@ try {
     $safety = Get-Content -LiteralPath (Join-Path $PSScriptRoot "antigravity-implement-safety.txt") -Raw -Encoding UTF8
     [IO.File]::WriteAllText($promptFile, "$safety`n`n---`n`n$spec", (New-Object Text.UTF8Encoding($false)))
     try {
-        $procArgs = @("-PromptFile",$promptFile,"-WorkDir",$root,"-Timeout",[string]$Timeout)
+        $procArgs = @("-PromptFile",$promptFile,"-WorkDir",$root,"-Timeout",[string]$Timeout,"-AgentMode","accept-edits")
         if ($Attachment) { $procArgs += @("-Attachment", $Attachment) }
         if ($AttachmentList) { $procArgs += @("-AttachmentList", $AttachmentList) }
         if ($Model) { $procArgs += @("-Model",$Model) }

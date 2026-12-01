@@ -18,7 +18,7 @@ Claude CodeまたはCodexからAntigravity CLIへ質問、レビュー、実装�
 
 ## 前提条件
 
-- Antigravity CLI（`agy`）1.1.9 以降がインストール・認証済みであること（1.1.1 で `--print` の仕様が変わり、1.1.9 で print mode のスラッシュコマンド/スキル展開と `--disable-slash-commands` が追加された。wrapper は同フラグを常時付加するため、それ以前のバージョンは非対応。動作確認は 1.2.7）
+- Antigravity CLI（`agy`）1.1.9 以降がインストール・認証済みであること（1.1.1 で `--print` の仕様が変わり、1.1.9 で print mode のスラッシュコマンド/スキル展開と `--disable-slash-commands` が追加された。wrapper は同フラグを常時付加するため、それ以前のバージョンは非対応。また wrapper は Agent Mode の固定に `--settings` / `--mode` を使う。`--settings` の導入版は changelog に明記がなく、存在を確認できる最古の版が 1.5.8 のため、**1.5.8 以降を必須**とする(それ未満では `--settings` が未知のフラグとして起動時エラーになり得る)。Agent Mode 固定の動作確認は 1.5.21、その他の記述は特記がない限り 1.2.7 時点の実測）
 - Windows PowerShell 5.1+、またはbash
 - 実装委任では対象が現在の作業ディレクトリのGitリポジトリ（ユーザーが作業中のプロジェクト）で、開始時点のworktreeがcleanであること。委任のためにリポジトリを新規作成しない（同一セッションの再委任は helper の `-Session` / `--session` で継続可能）
 
@@ -109,6 +109,7 @@ Claude Codeでは `/ask-antigravity ...` のように呼び出します。
 
 - プロンプトはコマンドラインへ直接展開せず、wrapperが安全な入力経路でCLIへ渡します。
 - wrapperは値を取らないboolean `agy --sandbox` を常に有効化します。`read-only` や `workspace-write` のようなmode値は渡しません。
+- wrapperはAgent Modeを固定します。既定は Default(読み取り専用)で、wrapper所有の一時settingsファイル(作業ディレクトリの外、実行後に削除)経由で `agy --settings` に渡します。`antigravity-implement` は `accept-edits`(`agy --mode accept-edits`)を使います。切り替えは `-AgentMode` / `--agent-mode`(許可値は `default` と `accept-edits` のみ)。ワークスペース外のファイルアクセスはagyの権限判定で拒否されますが、OSの一時ディレクトリ(`%TEMP%` 等)はagy側の扱いにより対象外です。
 - コンテキストは依頼に必要な範囲だけを外部サービスへ送信します。
 - mediaは元ファイルを直接workspaceへ公開せず、wrapper所有の一時workspaceへcopyします。順序、元ファイル名、MIME、byte数をmanifest化します。
 - ディレクトリ、symlink / reparse point、認識できない形式を拒否します。未検証形式を暗黙変換しません。

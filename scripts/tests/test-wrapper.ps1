@@ -331,6 +331,67 @@ try {
         if($r.Code-ne 1){throw "$($r.Out)`n$($r.Err)"}
         if($r.Out-notmatch[regex]::Escape("no trailing newline before error`n[ANTIGRAVITY_WRAPPER_ERROR]")){throw "sentinel not on new line: $($r.Out)"}
     }
+    Case "agent_mode default passes settings file and no --mode" {
+        $env:FAKE_MODE="success"; $copy=Join-Path $Root "settings_copy_default.json"
+        Remove-Item -LiteralPath $copy -ErrorAction SilentlyContinue
+        $env:FAKE_SETTINGS_COPY=$copy
+        $r=RunSplit @("-Prompt","x")
+        Remove-Item Env:FAKE_SETTINGS_COPY -ErrorAction SilentlyContinue
+        if($r.Code-ne 0){throw "$($r.Out)`n$($r.Err)"}
+        $argv=@(Get-Content $env:FAKE_ARGS -Encoding UTF8)
+        if($argv-notcontains"--settings"){throw "argv missing --settings"}
+        if($argv-contains"--mode"){throw "argv must not contain --mode"}
+        if(-not (Test-Path -LiteralPath $copy)){throw "settings file content was not captured"}
+        $content=[IO.File]::ReadAllText($copy)
+        if($content-ne '{"agentMode":""}'){throw "settings content mismatch: $content"}
+        $bytes=[IO.File]::ReadAllBytes($copy); if($bytes[0]-eq 0xEF){throw "settings file must not have BOM"}
+        $path=$argv[[array]::IndexOf($argv,"--settings")+1]
+        if(-not $path.StartsWith((Join-Path $env:TEMP "antigravity-settings-"),[StringComparison]::OrdinalIgnoreCase)){throw "settings file not in TEMP: $path"}
+        if($r.Err-notmatch'ANTIGRAVITY: workdir=.* timeout=180s agent_mode=default'){throw "missing agent_mode info line: $($r.Err)"}
+    }
+    Case "agent_mode accept-edits passes --mode and no settings" {
+        $env:FAKE_MODE="success"
+        $r=RunSplit @("-Prompt","x","-AgentMode","accept-edits")
+        if($r.Code-ne 0){throw "$($r.Out)`n$($r.Err)"}
+        $argv=@(Get-Content $env:FAKE_ARGS -Encoding UTF8)
+        $i=[array]::IndexOf($argv,"--mode")
+        if($i-lt 0-or$argv[$i+1]-ne"accept-edits"){throw "argv missing --mode accept-edits"}
+        if($argv-contains"--settings"){throw "argv must not contain --settings"}
+        if($r.Err-notmatch'agent_mode=accept-edits'){throw "missing agent_mode info line: $($r.Err)"}
+    }
+    Case "agent_mode invalid values rejected" {
+        $env:FAKE_MODE="success"
+        foreach($m in @("auto","plan"," ","Default","ACCEPT-EDITS")){
+            $r=Run @("-Prompt","x","-WorkDir",$Work,"-AgentMode",$m)
+            if($r.Code-ne 1-or$r.Text-notmatch'\[ANTIGRAVITY_WRAPPER_ERROR\].*-AgentMode'){throw "mode '$m' not rejected: $($r.Text)"}
+        }
+    }
+    Case "agent_mode settings file cleaned up on success failure and timeout" {
+        $settingsTemp=Join-Path $Root "settings-temp"; New-Item -ItemType Directory -Path $settingsTemp|Out-Null
+        $previousTemp=$env:TEMP
+        try {
+            $env:TEMP=$settingsTemp
+            $env:FAKE_MODE="success"; $r=Run @("-Prompt","x","-WorkDir",$Work)
+            if($r.Code-ne 0){throw "success run failed: $($r.Text)"}
+            if(@(Get-ChildItem -LiteralPath $settingsTemp -Filter "antigravity-settings-*" -Force).Count){throw "settings file leaked after success"}
+            $env:FAKE_MODE="fail"; $r=Run @("-Prompt","x","-WorkDir",$Work)
+            if($r.Code-ne 7){throw "failure run unexpected: $($r.Text)"}
+            if(@(Get-ChildItem -LiteralPath $settingsTemp -Filter "antigravity-settings-*" -Force).Count){throw "settings file leaked after agy failure"}
+            $env:FAKE_MODE="sleep"; $r=Run @("-Prompt","x","-WorkDir",$Work,"-Timeout","1")
+            if($r.Code-ne 2){throw "timeout run unexpected: $($r.Text)"}
+            if(@(Get-ChildItem -LiteralPath $settingsTemp -Filter "antigravity-settings-*" -Force).Count){throw "settings file leaked after timeout"}
+        } finally { $env:TEMP=$previousTemp; $env:FAKE_MODE="success" }
+    }
+    Case "agent_mode no settings file for ShowModel and SetModel" {
+        $settingsTemp=Join-Path $Root "settings-temp2"; New-Item -ItemType Directory -Path $settingsTemp|Out-Null
+        $previousTemp=$env:TEMP
+        try {
+            $env:TEMP=$settingsTemp
+            $r=Run @("-ShowModel"); if($r.Code-ne 0){throw $r.Text}
+            $r=Run @("-SetModel","some-model"); if($r.Code-ne 0){throw $r.Text}
+            if(@(Get-ChildItem -LiteralPath $settingsTemp -Force).Count){throw "temp files created for non-agy path"}
+        } finally { $env:TEMP=$previousTemp }
+    }
 } finally {
     $env:PATH=$oldPath; Remove-Item Env:ANTIGRAVITY_WRAPPER_MODEL -ErrorAction SilentlyContinue
     Remove-Item Env:ANTIGRAVITY_WRAPPER_CONFIG -ErrorAction SilentlyContinue

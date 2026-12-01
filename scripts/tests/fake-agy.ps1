@@ -6,6 +6,11 @@ $reader = New-Object IO.StreamReader([Console]::OpenStandardInput(), (New-Object
 $inputText = $reader.ReadToEnd()
 [IO.File]::WriteAllText($env:FAKE_STDIN, $inputText, (New-Object Text.UTF8Encoding($false)))
 [IO.File]::WriteAllText($env:FAKE_CWD, (Get-Location).Path, (New-Object Text.UTF8Encoding($false)))
+if ($env:FAKE_SETTINGS_COPY) {
+    for ($i = 0; $i -lt $Arguments.Count - 1; $i++) {
+        if ($Arguments[$i] -eq "--settings" -and (Test-Path -LiteralPath $Arguments[$i + 1])) { Copy-Item -LiteralPath $Arguments[$i + 1] -Destination $env:FAKE_SETTINGS_COPY -Force }
+    }
+}
 if ($env:FAKE_WRITE_FILE) { [IO.File]::WriteAllText($env:FAKE_WRITE_FILE, "fake change", (New-Object Text.UTF8Encoding($false))) }
 if ($env:FAKE_STDERR) { [Console]::Error.WriteLine($env:FAKE_STDERR) }
 

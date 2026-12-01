@@ -6,6 +6,7 @@
     [string]$AttachmentList = "",
     [string]$Model = "",
     [string]$WorkDir = "",
+    [string]$AgentMode = "default",
     [int]$Timeout = 180,
     [string]$SetModel = "",
     [switch]$ShowModel
@@ -19,12 +20,16 @@ $ConfigFile = if ($env:ANTIGRAVITY_WRAPPER_CONFIG) { $env:ANTIGRAVITY_WRAPPER_CO
 $ModelRegex = '^[A-Za-z0-9._:/-]+$'
 $OwnedWorkDir = ""
 $OwnedMediaDir = ""
+$OwnedSettingsFile = ""
 # Set by the streaming loop once any text_delta has been written to stdout; used so that any
 # sentinel line printed afterwards (by Fail or the success path) starts on its own line.
 $StreamedToStdout = $false
 $StreamedEndsWithNewline = $true
 
 function Fail([int]$Code, [string]$Message) {
+    if ($script:OwnedSettingsFile) {
+        Remove-Item -LiteralPath $script:OwnedSettingsFile -Force -ErrorAction SilentlyContinue
+    }
     if ($script:OwnedMediaDir) {
         Remove-Item -LiteralPath $script:OwnedMediaDir -Recurse -Force -ErrorAction SilentlyContinue
     }
@@ -180,6 +185,7 @@ if ($PromptFile) {
 }
 if ([string]::IsNullOrWhiteSpace($Prompt)) { Fail 1 "-Prompt is required." }
 if ($Timeout -le 0) { Fail 1 "-Timeout must be greater than zero." }
+if ($AgentMode -cne "default" -and $AgentMode -cne "accept-edits") { Fail 1 "-AgentMode must be 'default' or 'accept-edits' (got: '$AgentMode')." }
 $inputText = "## Request`n`n$Prompt"
 if ($ContextFile) {
     if (-not (Test-Path -LiteralPath $ContextFile -PathType Leaf)) { Fail 1 "Context file not found: $ContextFile" }
@@ -216,6 +222,17 @@ $agyArgs = @(
     "--disable-slash-commands", "--output-format", "stream-json", "--sandbox", "--new-project", "--add-dir", $resolvedWorkDir
 )
 if ($OwnedMediaDir) { $agyArgs += @("--add-dir", $OwnedMediaDir) }
+# Agent Mode is pinned explicitly. "default" is selected through a wrapper-owned settings file kept
+# outside the workdir (agy has no --mode value for it); "accept-edits" uses --mode.
+if ($AgentMode -eq "accept-edits") {
+    $agyArgs += @("--mode", "accept-edits")
+} else {
+    $OwnedSettingsFile = Join-Path $env:TEMP ("antigravity-settings-" + [guid]::NewGuid().ToString("N") + ".json")
+    try { [IO.File]::WriteAllText($OwnedSettingsFile, '{"agentMode":""}', (New-Object Text.UTF8Encoding($false))) }
+    catch { Fail 1 "Unable to write temporary settings file: $($_.Exception.Message)" }
+    $agyArgs += @("--settings", $OwnedSettingsFile)
+}
+[Console]::Error.WriteLine("ANTIGRAVITY: workdir=$resolvedWorkDir timeout=${Timeout}s agent_mode=$AgentMode")
 if ($Model) { $agyArgs += @("--model", $Model); [Console]::Error.WriteLine("MODEL: $Model") }
 $info = New-Object Diagnostics.ProcessStartInfo
 if ([IO.Path]::GetExtension($agy) -ieq ".cmd" -or [IO.Path]::GetExtension($agy) -ieq ".bat") {
@@ -494,6 +511,7 @@ try {
         }
         [Console]::Out.Flush()
     }
+    if ($OwnedSettingsFile) { Remove-Item -LiteralPath $OwnedSettingsFile -Force; $OwnedSettingsFile = "" }
     if ($OwnedMediaDir) { Remove-Item -LiteralPath $OwnedMediaDir -Recurse -Force; $OwnedMediaDir = "" }
     if ($OwnedWorkDir) { Remove-Item -LiteralPath $OwnedWorkDir -Recurse -Force; $OwnedWorkDir = "" }
 } catch { Fail 1 $_.Exception.Message }
