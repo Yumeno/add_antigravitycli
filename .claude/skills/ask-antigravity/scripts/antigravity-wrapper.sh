@@ -141,6 +141,16 @@ fi
 if [[ -z "$PRINT_TIMEOUT" ]]; then PRINT_TIMEOUT="$TIMEOUT"; fi
 [[ "$PRINT_TIMEOUT" =~ ^[1-9][0-9]*$ ]] ||
     die 1 "--print-timeout must be a positive integer (got: '$PRINT_TIMEOUT')."
+# Parent-side hard kill deadline = agy's own cutoff (--print-timeout) + KILL_GRACE. agy may spend up to
+# 30s after the cutoff/result on shutdown (agy 1.5.5), so the grace is 30s plus a 5s margin. It is
+# anchored on PRINT_TIMEOUT, not --timeout: agy's cutoff therefore always fires first (also when
+# --print-timeout is given separately, larger or smaller than --timeout) and always has the full
+# grace to emit `result`/AGY_ERROR. ANTIGRAVITY_WRAPPER_KILL_GRACE overrides it (seconds, >= 0);
+# it exists so tests can shorten it. Accepted range: integer 0-3600.
+KILL_GRACE="${ANTIGRAVITY_WRAPPER_KILL_GRACE:-35}"
+[[ "$KILL_GRACE" =~ ^[0-9]{1,4}$ && "$KILL_GRACE" -le 3600 ]] ||
+    die 1 "ANTIGRAVITY_WRAPPER_KILL_GRACE must be an integer from 0 to 3600 (got: '$KILL_GRACE')."
+PARENT_TIMEOUT=$(( PRINT_TIMEOUT + KILL_GRACE ))
 [[ "$DANGEROUS" -eq 0 || "${ANTIGRAVITY_ALLOW_DANGEROUS:-}" == 1 ]] ||
     die 1 '--dangerously-skip-permissions requires ANTIGRAVITY_ALLOW_DANGEROUS=1.'
 command -v agy >/dev/null 2>&1 || die 127 'agy CLI was not found in PATH.'
@@ -282,8 +292,8 @@ else
 fi
 [[ "$DANGEROUS" -eq 0 ]] || ARGS+=(--dangerously-skip-permissions)
 [[ -z "$MODEL" ]] || printf 'MODEL: %s\n' "$MODEL" >&2
-printf 'ANTIGRAVITY: workdir=%s timeout=%ss sandbox=%s dangerous=%s agent_mode=%s\n' \
-    "$WORKDIR" "$TIMEOUT" "$SANDBOX" "$DANGEROUS" "$AGENT_MODE" >&2
+printf 'ANTIGRAVITY: workdir=%s timeout=%ss sandbox=%s dangerous=%s agent_mode=%s kill_deadline=%ss\n' \
+    "$WORKDIR" "$TIMEOUT" "$SANDBOX" "$DANGEROUS" "$AGENT_MODE" "$PARENT_TIMEOUT" >&2
 
 # Probe once whether the available `timeout`/`gtimeout` binary supports `-k`/`--kill-after`: GNU
 # coreutils does, some minimal builds (e.g. busybox) do not. When supported, a lingering child that
@@ -300,9 +310,9 @@ elif command -v gtimeout >/dev/null 2>&1; then
 fi
 if [[ -n "$TIMEOUT_BIN" ]]; then
     if "$TIMEOUT_BIN" --kill-after=1 1 true >/dev/null 2>&1; then
-        TIMEOUT_CMD=("$TIMEOUT_BIN" "--kill-after=5" "${TIMEOUT}s")
+        TIMEOUT_CMD=("$TIMEOUT_BIN" "--kill-after=5" "${PARENT_TIMEOUT}s")
     else
-        TIMEOUT_CMD=("$TIMEOUT_BIN" "${TIMEOUT}s")
+        TIMEOUT_CMD=("$TIMEOUT_BIN" "${PARENT_TIMEOUT}s")
     fi
 else
     printf 'Warning: parent timeout command unavailable; relying on agy --print-timeout.\n' >&2
@@ -628,12 +638,60 @@ if [[ -n "$STREAM_TOOL" && -s "${RESULT_FILE}.streamed" ]]; then
 fi
 
 [[ -s "$ERR_FILE" ]] && cat "$ERR_FILE" >&2
+
+# Read one top-level field (string, true/false, or compact JSON for other types) from the JSON
+# document on stdin. Uses the JSON tool the wrapper already selected; if there is none, or it cannot
+# parse the input, a sed fallback reads string/boolean values (escape sequences stay undecoded).
+# Prints nothing when the key is absent.
+json_get_str() {
+    local key="$1" input out
+    input="$(sed '1s/^\xEF\xBB\xBF//')"
+    [[ -n "$input" ]] || return 0
+    case "${JSON_TOOL:-}" in
+        python3|python)
+            out="$(printf '%s' "$input" | "$JSON_TOOL" -c '
+import sys, json
+for s in (sys.stdin, sys.stdout):
+    if hasattr(s, "reconfigure"):
+        s.reconfigure(encoding="utf-8")
+d = json.loads(sys.stdin.read())
+v = d.get(sys.argv[1]) if isinstance(d, dict) else None
+if isinstance(v, bool): v = "true" if v else "false"
+elif v is not None and not isinstance(v, str): v = json.dumps(v)
+sys.stdout.write("" if v is None else v)
+' "$key" 2>/dev/null)" && { printf '%s' "$out"; return 0; } ;;
+        node)
+            out="$(printf '%s' "$input" | node -e '
+const d = JSON.parse(require("fs").readFileSync(0, "utf-8"));
+let v = (d && typeof d === "object") ? d[process.argv[1]] : undefined;
+if (typeof v === "boolean") v = v ? "true" : "false";
+else if (v !== undefined && v !== null && typeof v !== "string") v = JSON.stringify(v);
+process.stdout.write(v == null ? "" : v);
+' "$key" 2>/dev/null)" && { printf '%s' "$out"; return 0; } ;;
+        jq)
+            out="$(printf '%s' "$input" | jq -r --arg k "$key" 'if type == "object" then .[$k] else null end | if . == null then "" elif type == "string" then . elif type == "boolean" then tostring else tojson end' 2>/dev/null | tr -d '\r')" && { printf '%s' "$out"; return 0; } ;;
+    esac
+    printf '%s' "$input" | sed -n -E -e 's/.*"'"$key"'": *"(([^"\\]|\\.)*)".*/\1/p' -e t -e 's/.*"'"$key"'": *(true|false).*/\1/p' | head -n 1
+}
+# Top-level field of the one-line result JSON in file $1 (empty when the file or key is absent).
+json_str_field() {
+    [[ -s "$1" ]] || return 0
+    json_get_str "$2" <"$1" | tr '\r\n' '  '
+}
+# agy 1.5+: fields of the last `AGY_ERROR: {json}` stderr line (`line` = the whole line).
+agy_error_field() {
+    [[ -s "$ERR_FILE" ]] || return 0
+    local line; line="$(grep -E '^[[:space:]]*AGY_ERROR:' "$ERR_FILE" | tail -n 1)"
+    [[ -n "$line" ]] || return 0
+    if [[ "$1" == line ]]; then printf '%s' "$line" | sed -E 's/^[[:space:]]+//'; return 0; fi
+    printf '%s' "$line" | sed -E 's/^[[:space:]]*AGY_ERROR:[[:space:]]*//' | json_get_str "$1" | tr '\r\n' '  '
+}
 if [[ "$AGY_EXIT" -eq 124 || "$AGY_EXIT" -eq 137 ]]; then
     # A parser failure is the root cause even if agy itself was killed by SIGPIPE (141) once its
     # stdout reader (the parser) went away; but a genuine agy-side timeout (124/137) takes priority
     # here since PARSER_EXIT in that case is just EOF-driven and not informative.
     stdout_sentinel_newline_if_needed
-    die 2 "agy CLI timed out after ${TIMEOUT}s."
+    die 2 "agy CLI timed out after ${PRINT_TIMEOUT}s."
 fi
 # PARSER_EXIT semantics (stream mode only): 0 = ok, 2 = no recognizable JSON event at all
 # (raw/garbage stream), 3 = completely empty stream, 4 = a fatal `error` event with no following
@@ -655,11 +713,42 @@ fi
 if [[ "$AGY_EXIT" -ne 0 ]] && ! [[ -n "$STREAM_TOOL" && "$AGY_EXIT" -eq 141 && "$PARSER_EXIT_RECOGNIZED" -eq 1 ]]; then
     if [[ -n "$STREAM_TOOL" ]]; then
         : # deltas (if any) were already streamed live; nothing buffered to replay.
+    elif [[ "$OUTPUT_FORMAT" == json ]]; then
+        # Buffered JSON (jq): print only the `response` (a partial one precedes the sentinel), never
+        # the raw envelope.
+        RESPONSE_FILE="$(mktemp "${TMPDIR:-/tmp}/antigravity_response.XXXXXX")" || die 1 'Unable to create temporary response file.'
+        jq -r '.response // "" | if type == "string" then . else tostring end | @base64' "$OUT_FILE" 2>/dev/null | tr -d '\n\r' | base64 -d >"$RESPONSE_FILE" 2>/dev/null || : >"$RESPONSE_FILE"
+        if [[ -s "$RESPONSE_FILE" ]]; then
+            cat "$RESPONSE_FILE"
+            [[ "$(tail -c 1 "$RESPONSE_FILE" | od -An -tx1 | tr -d ' \n')" == "0a" ]] || printf '\n'
+        fi
     else
         [[ ! -s "$OUT_FILE" ]] || cat "$OUT_FILE"
     fi
     stdout_sentinel_newline_if_needed
-    printf '%s agy CLI exited with non-zero status: %s\n' "$ERROR_SENTINEL" "$AGY_EXIT"
+    RESULT_SRC="$OUT_FILE"; [[ -z "$STREAM_TOOL" ]] || RESULT_SRC="$RESULT_FILE"
+    EXIT_FIN_REASON="$(json_str_field "$RESULT_SRC" finished_reason)"
+    EXIT_AGY_REASON="$(agy_error_field reason)"
+    # A --print-timeout cutoff (exit 3 + AGY_ERROR reason print_timeout, or result finished_reason
+    # print_timeout) is the wrapper's timeout contract: exit 2.
+    if [[ "$EXIT_FIN_REASON" == print_timeout || ( "$AGY_EXIT" -eq 3 && "$EXIT_AGY_REASON" == print_timeout ) ]]; then
+        die 2 "agy CLI timed out after ${PRINT_TIMEOUT}s."
+    fi
+    EXIT_DETAIL=""
+    EXIT_AGY_SHORT="$(agy_error_field short_error)"
+    if [[ -n "$EXIT_AGY_SHORT" ]]; then
+        EXIT_DETAIL=" AGY_ERROR: $EXIT_AGY_SHORT"
+        EXIT_AGY_META=""
+        EXIT_AGY_STATUS="$(agy_error_field status)"; EXIT_AGY_RETRY="$(agy_error_field retryable)"
+        [[ -z "$EXIT_AGY_STATUS" ]] || EXIT_AGY_META="status=$EXIT_AGY_STATUS"
+        [[ -z "$EXIT_AGY_RETRY" ]] || EXIT_AGY_META+="${EXIT_AGY_META:+, }retryable=$EXIT_AGY_RETRY"
+        [[ -z "$EXIT_AGY_META" ]] || EXIT_DETAIL+=" ($EXIT_AGY_META)"
+    elif [[ -n "$(agy_error_field line)" ]]; then EXIT_DETAIL=" $(agy_error_field line)"; fi
+    if [[ -n "$EXIT_FIN_REASON" ]]; then
+        EXIT_RESULT_ERR="$(json_str_field "$RESULT_SRC" error)"
+        EXIT_DETAIL+=" (finished_reason=$EXIT_FIN_REASON${EXIT_RESULT_ERR:+: $EXIT_RESULT_ERR})"
+    fi
+    printf '%s agy CLI exited with non-zero status: %s.%s\n' "$ERROR_SENTINEL" "$AGY_EXIT" "$EXIT_DETAIL"
     exit "$AGY_EXIT"
 fi
 
@@ -916,7 +1005,15 @@ emit_response() {
     fi
 }
 
-if [[ "$STATUS_LINE" == "TIMEOUT" ]]; then
+FIN_REASON="$(json_str_field "$OUT_FILE" finished_reason)"
+if [[ "$FIN_REASON" == "print_timeout" ]]; then
+    if [[ "$STREAMED" -eq 1 && "$STREAMED_ENDS_NL" != "1" ]]; then printf '\n'; fi
+    printf '%s agy CLI timed out after %ss.\n' "$ERROR_SENTINEL" "$PRINT_TIMEOUT"
+    [[ -z "$DENIED_TEXT" ]] || printf '[ANTIGRAVITY_DENIED_ACTIONS] %s\n' "$DENIED_TEXT"
+    [[ "$RESPONSE_IS_EMPTY" -eq 1 || "$STREAMED" -eq 1 ]] || emit_response
+    printf 'Error: agy CLI timed out after %ss.\n' "$PRINT_TIMEOUT" >&2
+    exit 2
+elif [[ "$STATUS_LINE" == "TIMEOUT" ]]; then
     if [[ "$STREAMED" -eq 1 && "$STREAMED_ENDS_NL" != "1" ]]; then printf '\n'; fi
     printf '%s agy reported status TIMEOUT.\n' "$ERROR_SENTINEL"
     [[ -z "$DENIED_TEXT" ]] || printf '[ANTIGRAVITY_DENIED_ACTIONS] %s\n' "$DENIED_TEXT"
@@ -925,7 +1022,12 @@ if [[ "$STATUS_LINE" == "TIMEOUT" ]]; then
     exit 2
 elif [[ "$STATUS_LINE" != "SUCCESS" ]]; then
     if [[ "$STREAMED" -eq 1 && "$STREAMED_ENDS_NL" != "1" ]]; then printf '\n'; fi
-    printf '%s agy reported status %s.\n' "$ERROR_SENTINEL" "$STATUS_LINE"
+    STATUS_DETAIL=""
+    if [[ -n "$FIN_REASON" ]]; then
+        STATUS_RESULT_ERR="$(json_str_field "$OUT_FILE" error)"
+        STATUS_DETAIL=" (finished_reason=$FIN_REASON${STATUS_RESULT_ERR:+: $STATUS_RESULT_ERR})"
+    fi
+    printf '%s agy reported status %s.%s\n' "$ERROR_SENTINEL" "$STATUS_LINE" "$STATUS_DETAIL"
     [[ -z "$DENIED_TEXT" ]] || printf '[ANTIGRAVITY_DENIED_ACTIONS] %s\n' "$DENIED_TEXT"
     [[ "$RESPONSE_IS_EMPTY" -eq 1 || "$STREAMED" -eq 1 ]] || emit_response
     printf 'Error: agy reported status %s.\n' "$STATUS_LINE" >&2

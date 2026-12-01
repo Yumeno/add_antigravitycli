@@ -111,6 +111,31 @@ function Write-StreamEnvelope([string]$Response) {
     Write-Line @{ event = "result"; result = $result }
 }
 
+# Mimics agy 1.5.x exit-3 behavior. print_timeout: stderr is 3 lines (notice, error, AGY_ERROR) and the
+# result event carries finished_reason=print_timeout; FAKE_PARTIAL=1 emits a text_delta first.
+# api_error: AGY_ERROR with a reason other than print_timeout.
+# FAKE_PARTIAL=1 streams a text_delta; FAKE_PARTIAL=result puts the partial text only in result.response.
+function Write-ExitThree([string]$Reason, [string]$ShortError, [string]$FinishedReason, [string]$ErrStatus, [bool]$Retryable) {
+    Write-Line @{ event = "init"; conversation_id = "fake"; init = @{} }
+    $partial = ""
+    if ($env:FAKE_PARTIAL -eq "result") { $partial = "partial answer" }
+    if ($env:FAKE_PARTIAL -eq "1") {
+        $partial = "partial answer"
+        Write-Line @{ event = "step_update"; step_update = @{ conversation_id = "fake"; step_index = 1; state = "ACTIVE"; step_type = "agent_response"; text_delta = $partial } }
+    }
+    $short = if ($env:FAKE_SHORT_ERROR) { $env:FAKE_SHORT_ERROR } else { $ShortError }
+    if ($Reason -eq "print_timeout") { [Console]::Error.WriteLine("[agy] print timeout after 8s with turn in progress; returning partial output") }
+    [Console]::Error.WriteLine("error: $short")
+    $errJson = ([ordered]@{ short_error = $short; status = $ErrStatus; retryable = $Retryable; reason = $Reason } | ConvertTo-Json -Compress)
+    [Console]::Error.WriteLine("AGY_ERROR: $errJson")
+    $result = [ordered]@{
+        conversation_id = "fake"; status = "ERROR"; response = $partial; error = $short
+        duration_seconds = 0; num_turns = 1; usage = @{}; finished_reason = $FinishedReason
+    }
+    Write-Line @{ event = "result"; result = $result }
+    exit 3
+}
+
 if ($env:FAKE_RAW) { Write-Output $env:FAKE_RAW; exit 0 }
 
 switch ($env:FAKE_MODE) {
@@ -122,6 +147,14 @@ switch ($env:FAKE_MODE) {
         exit 0
     }
     "sleep" { Start-Sleep -Seconds 10; Write-Output "late" }
+    "print_timeout" { Write-ExitThree "print_timeout" "print timeout after 8s with the turn still in progress; the response is partial" "print_timeout" "DEADLINE_EXCEEDED" $false }
+    "api_error" { Write-ExitThree "api_error" "quota exceeded for the requested model" "error" "RESOURCE_EXHAUSTED" $true }
+    "late_exit" {
+        # Emits a complete result, then lingers FAKE_EXIT_DELAY seconds before exiting (agy's shutdown grace).
+        Write-StreamEnvelope "fake response"
+        Start-Sleep -Seconds ([double]$env:FAKE_EXIT_DELAY)
+        exit 0
+    }
     default {
         if ($useJson) { Write-JsonEnvelope "fake response" }
         elseif ($useStream) { Write-StreamEnvelope "fake response" }

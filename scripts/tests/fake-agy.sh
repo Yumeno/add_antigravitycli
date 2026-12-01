@@ -316,6 +316,35 @@ main();
     rm -f "$response_file"
 }
 
+# Mimics agy 1.5.x exit-3 behavior (stderr + result with finished_reason). FAKE_AGY_MODE:
+#   print_timeout: stderr is 3 lines (notice, error, AGY_ERROR reason=print_timeout), finished_reason
+#                  print_timeout; FAKE_AGY_PARTIAL=1 emits a text_delta first.
+#   api_error:     AGY_ERROR with reason api_error, finished_reason error.
+# FAKE_AGY_EXIT_DELAY=N (any mode) sleeps N seconds after the output, before exiting (shutdown grace).
+# FAKE_AGY_SHORT_ERROR_FILE, when set, names a file whose content replaces short_error (already
+# JSON-escaped, used verbatim; a file because env vars can lose backslashes on Windows shells).
+emit_exit_three() {
+    local reason="$1" short="$2" fin="$3" status="$4" retryable="$5" partial=""
+    [[ -z "${FAKE_AGY_SHORT_ERROR_FILE:-}" ]] || short="$(cat "$FAKE_AGY_SHORT_ERROR_FILE")"
+    [[ "${FAKE_AGY_PARTIAL:-}" != 1 ]] || partial="partial answer"
+    if [[ "$use_stream" -eq 1 ]]; then
+        printf '%s\n' '{"event":"init","conversation_id":"fake","init":{}}'
+        [[ -z "$partial" ]] || printf '%s\n' '{"event":"step_update","step_update":{"conversation_id":"fake","step_index":1,"state":"ACTIVE","step_type":"agent_response","text_delta":"partial answer"}}'
+    fi
+    [[ "$reason" != print_timeout ]] || printf '%s\n' '[agy] print timeout after 8s with turn in progress; returning partial output' >&2
+    printf 'error: %s\n' "$short" >&2
+    printf 'AGY_ERROR: {"short_error":"%s","status":"%s","retryable":%s,"reason":"%s"}\n' "$short" "$status" "$retryable" "$reason" >&2
+    local result
+    result="{\"conversation_id\":\"fake\",\"status\":\"ERROR\",\"response\":\"$partial\",\"error\":\"$short\",\"duration_seconds\":0,\"num_turns\":1,\"usage\":{},\"finished_reason\":\"$fin\"}"
+    if [[ "$use_stream" -eq 1 ]]; then printf '{"event":"result","result":%s}\n' "$result"; else printf '%s\n' "$result"; fi
+    [[ -z "${FAKE_AGY_EXIT_DELAY:-}" ]] || sleep "$FAKE_AGY_EXIT_DELAY"
+    exit 3
+}
+case "${FAKE_AGY_MODE:-}" in
+    print_timeout) emit_exit_three print_timeout 'print timeout after 8s with the turn still in progress; the response is partial' print_timeout DEADLINE_EXCEEDED false ;;
+    api_error) emit_exit_three api_error 'quota exceeded for the requested model' error RESOURCE_EXHAUSTED true ;;
+esac
+
 if [[ -n "${FAKE_AGY_RAW:-}" ]]; then
     printf '%s\n' "$FAKE_AGY_RAW"
     exit "${FAKE_AGY_EXIT:-0}"
@@ -338,4 +367,5 @@ elif [[ "$use_json" -eq 1 ]]; then
 else
     [[ -z "${FAKE_AGY_OUTPUT+x}" ]] || printf '%s\n' "$FAKE_AGY_OUTPUT"
 fi
+[[ -z "${FAKE_AGY_EXIT_DELAY:-}" ]] || sleep "$FAKE_AGY_EXIT_DELAY"
 exit "${FAKE_AGY_EXIT:-0}"
