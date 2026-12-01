@@ -85,7 +85,7 @@ canary ファイルを置き、ファイルツール(`read_file` / `write_file`)
   - Minor「settings ファイルを作る処理が try の外」→ 採用。書き込み失敗を `Fail`(後始末つき)へ回す
   - Minor「削除失敗を黙殺している」→ 不採用。残る中身は `{"agentMode":""}` だけで秘密情報はなく、既存の一時ディレクトリの後始末と同じ扱い
 - agy(仕様)
-  - Critical「ユーザーの settings.json に `agentMode` が明示されている場合、`--settings` / `--mode` が優先されるか未検証」→ **未検証のまま残す**。ユーザーの settings.json を一時的に書き換える検証は、このセッションの権限分類器に拒否されたため実施していない(ユーザーと相談)
+  - Critical「ユーザーの settings.json に `agentMode` が明示されている場合、`--settings` / `--mode` が優先されるか未検証」→ ユーザーの許可を得て実測した。ユーザーの settings.json をバックアップして `"agentMode": "auto"` を一時的に追記し、ws 外の読み取りを試した。指定なしでは許可、`--settings <Default のファイル>` と `--mode accept-edits` ではどちらも拒否された。**ユーザー設定より wrapper の指定が優先される**。検証後に settings.json をバックアップから戻し、SHA-256 が元と一致することを確認した [実測: 1.5.21、各 1 件]。`--settings` がユーザー設定と項目単位でマージされるのか、丸ごと置き換えるのかは未検証
   - Major「Tool Permission `strict` との相互作用」→ changelog(1.5.7)によれば `strict` は accept-edits より優先され、編集にも承認を求める。その場合 implement は headless で拒否され、`denied_actions` で可視化される(安全側に失敗する)。ユーザーが自分で選んだ制限なので、wrapper では上書きしない
   - Major「README の前提バージョン」→ Codex と同じ指摘。採用済み
   - プロジェクト設定による上書き → 権限ルールは agy のプロジェクトに付くもので、wrapper は毎回 `--new-project` を付けるため引き継がれないと推定(未実測)

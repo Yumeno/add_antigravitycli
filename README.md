@@ -18,7 +18,9 @@ Claude CodeまたはCodexからAntigravity CLIへ質問、レビュー、実装�
 
 ## 前提条件
 
-- Antigravity CLI（`agy`）1.1.9 以降がインストール・認証済みであること（1.1.1 で `--print` の仕様が変わり、1.1.9 で print mode のスラッシュコマンド/スキル展開と `--disable-slash-commands` が追加された。wrapper は同フラグを常時付加するため、それ以前のバージョンは非対応。また wrapper は Agent Mode の固定に `--settings` / `--mode` を使う。`--settings` の導入版は changelog に明記がなく、存在を確認できる最古の版が 1.5.8 のため、**1.5.8 以降を必須**とする(それ未満では `--settings` が未知のフラグとして起動時エラーになり得る)。Agent Mode 固定の動作確認は 1.5.21、その他の記述は特記がない限り 1.2.7 時点の実測）
+- Antigravity CLI（`agy`）**1.5.8 以降**がインストール・認証済みであること。動作確認は 1.5.21。
+  - wrapper は `--disable-slash-commands`(1.1.9 で追加)を常に付け、Agent Mode の固定に `--settings` / `--mode` を使う。`--settings` の導入版は changelog に明記がなく、存在を確認できる最古の版が 1.5.8。それ未満では未知のフラグとして起動時エラーになり得る
+  - 1.5.21 で再実測したのは Agent Mode の固定、タイムアウト、画像生成、運用上の注意(下記)。それ以外の記述は、特記がない限り 1.2.7 時点の実測
 - Windows PowerShell 5.1+、またはbash
 - 実装委任では対象が現在の作業ディレクトリのGitリポジトリ（ユーザーが作業中のプロジェクト）で、開始時点のworktreeがcleanであること。委任のためにリポジトリを新規作成しない（同一セッションの再委任は helper の `-Session` / `--session` で継続可能）
 
@@ -59,7 +61,7 @@ bash scripts/install-for-claude-code.sh
 
 Antigravity CLI 自身のグローバルスキルとして導入します。CLI 版もフォルダ + `SKILL.md` 方式(`.agents` と同じ構造)を受け付けます。ソースは `.agents/skills/` を流用します。
 
-このスキル群の主な想定ホストは Claude Code / Codex です。Antigravity CLI 自身への導入は自己呼び出しになるため用途は限定的ですが、会話履歴を持たない新規インスタンスへの同一モデル並列レビュー(fresh-context セカンドオピニオン)や、`antigravity-implement` の独立検収ハーネスとして使えます。不要であれば導入しなくて構いません。
+このスキル群の主な想定ホストは Claude Code / Codex です。Antigravity CLI 自身への導入は自己呼び出しになるため用途は限定的ですが、会話履歴を持たない新規インスタンスへの同一モデル並列レビュー(fresh-context セカンドオピニオン)や、`antigravity-implement` の独立検収ハーネスとして使えます。不要であれば導入しなくて構いません。agy の中から wrapper を呼ぶと agy が入れ子で起動するので、後述の「呼び出し元のサンドボックス」の注意が当てはまります。
 
 ```powershell
 powershell -ExecutionPolicy Bypass -NoProfile -File scripts\install-for-antigravity.ps1
@@ -109,12 +111,13 @@ Claude Codeでは `/ask-antigravity ...` のように呼び出します。
 
 - プロンプトはコマンドラインへ直接展開せず、wrapperが安全な入力経路でCLIへ渡します。
 - wrapperは値を取らないboolean `agy --sandbox` を常に有効化します。`read-only` や `workspace-write` のようなmode値は渡しません。
-- wrapperはAgent Modeを固定します。既定は Default(読み取り専用)で、wrapper所有の一時settingsファイル(作業ディレクトリの外、実行後に削除)経由で `agy --settings` に渡します。`antigravity-implement` は `accept-edits`(`agy --mode accept-edits`)を使います。切り替えは `-AgentMode` / `--agent-mode`(許可値は `default` と `accept-edits` のみ)。ワークスペース外のファイルアクセスはagyの権限判定で拒否されますが、OSの一時ディレクトリ(`%TEMP%` 等)はagy側の扱いにより対象外です。
+- wrapperはAgent Modeを固定します。既定は Default で、wrapper所有の一時settingsファイル(作業ディレクトリの外、実行後に削除)経由で `agy --settings` に渡します。Default ではファイルの編集とシェルコマンドに承認が必要で、非対話実行では承認できないため自動拒否されます。つまり実質的に読み取り専用として動きます(1.5.21 で実測したのは編集の拒否。シェルコマンドの拒否は accept-edits で実測)。`antigravity-implement` は `accept-edits`(`agy --mode accept-edits`)を使い、ワークスペース内の編集だけが承認なしで通ります。切り替えは `-AgentMode` / `--agent-mode`(許可値は `default` と `accept-edits` のみ)。ワークスペース外のファイルアクセスはagyの権限判定で拒否されますが、OSの一時ディレクトリ(`%TEMP%` 等)はagy側の扱いにより対象外です。
 - コンテキストは依頼に必要な範囲だけを外部サービスへ送信します。
+- `-Timeout` / `--timeout` は agy に作業させる時間で、`agy --print-timeout` に渡します。wrapper は agy の終了処理(結果出力後に最大30秒)を待つため、親側の強制終了はその時間に35秒を足した時点で行います(bash版で `--print-timeout` を別指定した場合は、その値に35秒を足します)。タイムアウトは終了コード2と `[ANTIGRAVITY_WRAPPER_ERROR] agy ... timed out after ...` で報告します。agy 側の打ち切り(終了コード3、`finished_reason` が `print_timeout`)も同じ扱いで、部分応答があれば先に出力します。タイムアウト以外の agy の終了コード3(API・agent エラー)は終了コード3のまま、`AGY_ERROR` の内容をエラー行に含めます。
 - mediaは元ファイルを直接workspaceへ公開せず、wrapper所有の一時workspaceへcopyします。順序、元ファイル名、MIME、byte数をmanifest化します。
 - ディレクトリ、symlink / reparse point、認識できない形式を拒否します。未検証形式を暗黙変換しません。
 - helperの失敗sentinelとLLM回答を区別します。wrapper は `agy --output-format stream-json` を逐次解析して本文を到着順に出力し(tool の開始・完了は stderr の `ANTIGRAVITY: tool=...` 行)、headless で自動拒否された tool 権限(`denied_actions`)を `[ANTIGRAVITY_DENIED_ACTIONS]` 行で常に可視化します。応答が空で拒否がある場合は `[ANTIGRAVITY_WRAPPER_ERROR]` で失敗します。
-- 実装委任前にclean treeとsnapshotを確認し、実行後はGit diffとテストを呼び出し元が独立検収します。agy 1.2.7 の非対話実行では agent がシェルコマンドを実行できないため、テストは呼び出し元が実行し、失敗ログを添えて同じセッションで再委任します（helper はセッションが記録した差分以外の変更があれば停止します）。
+- 実装委任前にclean treeとsnapshotを確認し、実行後はGit diffとテストを呼び出し元が独立検収します。wrapper が Agent Mode を Default / accept-edits に固定するため、非対話実行では agent のシェルコマンドは自動拒否されます(1.5.21 で実測)。そのためテストは呼び出し元が実行し、失敗ログを添えて同じセッションで再委任します（helper はセッションが記録した差分以外の変更があれば停止します）。
 - 実装委任時の共通制約は `scripts/antigravity-implement-safety.txt` で管理します。
 - Windows の `.cmd` / `.bat` dispatch では、`WorkDir` などの引数にcmd.exe特殊文字を含めないでください。該当する入力はfail-closedで拒否します。
 - commit、push、PR作成、既存変更の破棄、権限拡大は自動実行しません。
@@ -148,6 +151,20 @@ bash scripts/antigravity-wrapper.sh --prompt "順番に比較して" \
 
 正常ワークロードの実測前に一律size capを設けていません。総byte数を実行前に表示し、利用者が送信量を判断できるようにします。
 
+## 運用上の注意(agy 1.5.x)
+
+- **会話データの蓄積**: agy 1.5.15 以降は保存済みの会話を自動で削除しません(それ以前は直近500件を超えた分を起動時に削除していた)。wrapper は毎回 `--new-project` で新しい会話を作るので、使い続けると `~/.gemini/antigravity-cli/conversations` と `brain/` が増え続けます(本リポジトリの開発端末では 122 件で約 51MB と約 34MB)。定期的に整理してください。
+  ```text
+  agy conversations list                          # 一覧と使用量
+  agy conversations clean --older-than 30d --dry-run   # 削除対象の確認
+  agy conversations clean --older-than 30d        # 削除(確認あり。-y で省略)
+  agy conversations compact                       # 重複メタデータの圧縮(元ファイルはバックアップとして残る)
+  ```
+  `clean` は会話をサブエージェントごと削除します。画像生成物(`brain/` 配下)も消えるかは未検証なので、必要な画像は先に `antigravity-artifact import` で取り込んでください。
+- **呼び出し元のサンドボックス**: wrapper は agy を子プロセスとして起動します。agy はネットワークと `~/.gemini/antigravity-cli/` への読み書きを必要とし、wrapper 自身も OS の一時ディレクトリ(`%TEMP%` / `$TMPDIR`)に作業ディレクトリ・media のコピー・一時 settings ファイルを書きます。呼び出し元(Codex や Claude Code、agy 自身)がコマンドを OS のサンドボックス内で実行していて、これらを許可していない場合、agy の起動や認証が失敗し得ます。その場合は呼び出し元のサンドボックスの外で wrapper を実行してください(サンドボックスごとの挙動は未実測)。
+- **Windows の terminal sandbox**: agy の terminal sandbox は Windows 11 24H2 以降で使えます。Windows 10 と 24H2 未満の Windows 11 では無効になり、コマンドは承認を求める方式に戻ります(changelog 1.4.1)。wrapper が固定する Agent Mode ではシェルコマンドが承認の対象なので、headless では自動拒否されます。これを実測したのは Windows 11 24H2 以降の端末だけで、Windows 10、24H2 未満、macOS / Linux での挙動は未実測です。
+- **PowerShell スクリプトの文字コード**: agy 1.5.3 以降、agy のファイルツールは非 ASCII を含む `.ps1` / `.psm1` / `.psd1` を UTF-8 BOM 付きで書きます(Windows PowerShell 5.1 互換のため)。実装委任の検収で、BOM の差分を想定外の変更と誤認しないでください。
+
 ## テスト
 
 実通信を必要としないunit testを先に実行してください。
@@ -166,7 +183,7 @@ Get-ChildItem scripts\tests\test-*.ps1 | ForEach-Object {
 
 wrapper の応答が依頼と無関係に `--print-timeout` フラグの解説になる場合、bundle 内の wrapper が古い（`--print` を渡す旧版）状態です。installer を再実行して更新してください。
 
-`[ANTIGRAVITY_WRAPPER_ERROR] agy produced no response because tool permissions were denied in headless mode.` と `[ANTIGRAVITY_DENIED_ACTIONS] ...` が出る場合、agent がシェルコマンド等の承認を要する tool を使おうとし、非対話実行のため自動拒否されています(agy 1.2.7 + `--sandbox` では Windows 上のシェルコマンドが該当します)。レビュー・質問用途では「tool を使わずコンテキストだけで答える」旨を指示に含めてください。実装委任でテスト実行やファイル複製が必要な場合の扱いは issue #17 を参照してください。
+`[ANTIGRAVITY_WRAPPER_ERROR] agy produced no response because tool permissions were denied in headless mode.` と `[ANTIGRAVITY_DENIED_ACTIONS] ...` が出る場合、agent がシェルコマンド等の承認を要する tool を使おうとし、非対話実行のため自動拒否されています。wrapper が固定する Agent Mode(Default / accept-edits)では、シェルコマンドとワークスペース外のファイルアクセスが該当します(1.5.21 で実測)。レビュー・質問用途では「tool を使わずコンテキストだけで答える」旨を指示に含めてください。実装委任でテスト実行やファイル複製が必要な場合の扱いは issue #17 を参照してください。
 
 Bash 版 wrapper は JSON 解析に `python3`、`python`、`node`(逐次出力)、または `jq`(完了後にまとめて出力)を使います。いずれも無い環境では従来の text 出力に戻り、拒否検知は無効になります(stderr に警告)。
 
