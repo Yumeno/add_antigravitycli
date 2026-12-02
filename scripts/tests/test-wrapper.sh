@@ -626,6 +626,214 @@ t_kill_grace_leading_zero() {
     done
     ANTIGRAVITY_WRAPPER_KILL_GRACE=0 PATH="$ROOT/bin:$PATH" bash "$WRAPPER" --prompt hi >/dev/null 2>&1
 }
+# --- issue #31: a descendant of agy keeps stdout open -------------------------------------------
+CHILD_PIDFILE="$ROOT/child.pid"
+kill_leftover_child() {
+    local p
+    p="$(cat "$CHILD_PIDFILE" 2>/dev/null || true)"
+    [[ -z "$p" ]] || kill "$p" >/dev/null 2>&1 || true
+    rm -f "$CHILD_PIDFILE"
+    unset FAKE_AGY_LEAVE_CHILD FAKE_AGY_CHILD_WRITE FAKE_AGY_EXIT_DELAY FAKE_AGY_PARTIAL FAKE_AGY_LINGER FAKE_AGY_LATE_WRITE FAKE_AGY_NO_RESULT FAKE_AGY_CHILD_PIDFILE FAKE_AGY_OUTPUT
+}
+trap 'kill_leftover_child; rm -rf "$ROOT"' EXIT
+# Distinct usable stream parsers (python3 or python, plus node).
+stream_tools() {
+    local t
+    for t in python3 python; do tool_is_usable "$t" && { printf '%s\n' "$t"; break; }; done
+    tool_is_usable node && printf 'node\n'
+    return 0
+}
+# run_guarded TOOL [wrapper args...]: sets out/code/err_text/elapsed; the wrapper is killed after 25s so a
+# regression (infinite wait) fails the test instead of hanging the suite.
+run_guarded() {
+    local tool="$1"; shift
+    local guard=()
+    command -v timeout >/dev/null 2>&1 && guard=(timeout -k 2 25)
+    local t0=$SECONDS
+    set +e
+    out="$(ANTIGRAVITY_WRAPPER_KILL_GRACE=1 ANTIGRAVITY_WRAPPER_JSON_TOOL="$tool" PATH="$ROOT/bin:$PATH" "${guard[@]}" bash "$WRAPPER" --prompt hi "$@" 2>"$ROOT/drain_err")"
+    code=$?
+    set -e
+    elapsed=$((SECONDS - t0))
+    err_text="$(cat "$ROOT/drain_err")"
+}
+# (a) result + normal exit, a descendant keeps stdout open: ends within the drain grace, body complete.
+t_drain_child_after_result() {
+    command -v timeout >/dev/null 2>&1 || return 0
+    local tool rc=0 body='drain body ascii 0123456789'
+    for tool in $(stream_tools); do
+        export FAKE_AGY_OUTPUT="$body" FAKE_AGY_LEAVE_CHILD=1 FAKE_AGY_CHILD_PIDFILE="$CHILD_PIDFILE"
+        run_guarded "$tool" --timeout 1
+        kill_leftover_child
+        if [[ $code -ne 0 || "$out" != "$body" || $elapsed -gt 10 || "$err_text" != *'stream drain cut after result (agy exit 0)'* ]]; then
+            printf '  [%s] code=%s elapsed=%ss out=%s err=%s\n' "$tool" "$code" "$elapsed" "$out" "$err_text"; rc=1
+        fi
+    done
+    return $rc
+}
+# (b) no result event, a descendant keeps stdout open: ends at PARENT_TIMEOUT+5s with exit 2 (timeout).
+t_drain_child_no_result() {
+    command -v timeout >/dev/null 2>&1 || return 0
+    local tool rc=0
+    for tool in $(stream_tools); do
+        export FAKE_AGY_OUTPUT='partial body' FAKE_AGY_NO_RESULT=1 FAKE_AGY_LEAVE_CHILD=1 FAKE_AGY_CHILD_PIDFILE="$CHILD_PIDFILE"
+        run_guarded "$tool" --timeout 1
+        kill_leftover_child
+        # PARENT_TIMEOUT = 1 + 1 = 2s, parser gives up at 2 + 5 = 7s.
+        if [[ $code -ne 2 || "$out" != *'[ANTIGRAVITY_WRAPPER_ERROR] agy CLI timed out'* || $elapsed -lt 6 || $elapsed -gt 14 \
+              || "$err_text" != *'stream drain timed out without a result event'* ]]; then
+            printf '  [%s] code=%s elapsed=%ss out=%s err=%s\n' "$tool" "$code" "$elapsed" "$out" "$err_text"; rc=1
+        fi
+    done
+    return $rc
+}
+# (c) result, then agy itself keeps running past the grace: the parser leaves at result+grace, the parent
+# timeout stops agy (124), and the SUCCESS result decides: exit 0 plus the diagnostic line.
+t_drain_agy_lingers_after_result() {
+    command -v timeout >/dev/null 2>&1 || return 0
+    local tool rc=0 body='linger body ascii'
+    for tool in $(stream_tools); do
+        export FAKE_AGY_OUTPUT="$body" FAKE_AGY_LINGER=30
+        run_guarded "$tool" --timeout 1
+        kill_leftover_child
+        if [[ $code -ne 0 || "$out" != "$body" || $elapsed -gt 12 || "$err_text" != *'stream drain cut after result (agy exit '* ]]; then
+            printf '  [%s] code=%s elapsed=%ss out=%s err=%s\n' "$tool" "$code" "$elapsed" "$out" "$err_text"; rc=1
+        fi
+    done
+    return $rc
+}
+# (d) agy writes after the parser has stopped reading and exits non-zero: the result still decides (exit 0).
+t_drain_late_write_nonzero() {
+    command -v timeout >/dev/null 2>&1 || return 0
+    local tool rc=0 body='late body ascii'
+    for tool in $(stream_tools); do
+        export FAKE_AGY_OUTPUT="$body" FAKE_AGY_LATE_WRITE=3 FAKE_AGY_LATE_EXIT=1
+        run_guarded "$tool" --timeout 4
+        kill_leftover_child
+        if [[ $code -ne 0 || "$out" != "$body" || "$err_text" != *'stream drain cut after result (agy exit '* ]]; then
+            printf '  [%s] code=%s elapsed=%ss out=%s err=%s\n' "$tool" "$code" "$elapsed" "$out" "$err_text"; rc=1
+        fi
+    done
+    return $rc
+}
+# (e) a print_timeout result is still exit 2 when the stream was cut after it.
+t_drain_cut_print_timeout_result() {
+    command -v timeout >/dev/null 2>&1 || return 0
+    local tool rc=0
+    for tool in $(stream_tools); do
+        export FAKE_AGY_MODE=print_timeout FAKE_AGY_EXIT_DELAY=30
+        run_guarded "$tool" --timeout 1
+        unset FAKE_AGY_MODE FAKE_AGY_EXIT_DELAY
+        kill_leftover_child
+        if [[ $code -ne 2 || "$out" != *'timed out after 1s'* ]]; then
+            printf '  [%s] code=%s elapsed=%ss out=%s err=%s\n' "$tool" "$code" "$elapsed" "$out" "$err_text"; rc=1
+        fi
+    done
+    return $rc
+}
+# (f) agy reports a real failure (AGY_ERROR line, exit 3) and a descendant holds the pipe: the drain cut must
+# not turn it into success/exit 1; api_error stays exit 3 with its details, print_timeout stays exit 2.
+t_drain_cut_agy_error_keeps_exit() {
+    command -v timeout >/dev/null 2>&1 || return 0
+    local tool rc=0
+    for tool in $(stream_tools); do
+        export FAKE_AGY_MODE=api_error FAKE_AGY_LEAVE_CHILD=1 FAKE_AGY_CHILD_PIDFILE="$CHILD_PIDFILE"
+        run_guarded "$tool" --timeout 1
+        kill_leftover_child
+        if [[ $code -ne 3 || "$out" != *'quota exceeded for the requested model'* || "$out" == *'timed out'* || "$err_text" != *'stream drain cut after result (agy exit 3)'* ]]; then
+            printf '  [%s api_error] code=%s elapsed=%ss out=%s err=%s\n' "$tool" "$code" "$elapsed" "$out" "$err_text"; rc=1
+        fi
+        export FAKE_AGY_MODE=print_timeout FAKE_AGY_LEAVE_CHILD=1 FAKE_AGY_CHILD_PIDFILE="$CHILD_PIDFILE"
+        run_guarded "$tool" --timeout 1
+        unset FAKE_AGY_MODE
+        kill_leftover_child
+        if [[ $code -ne 2 || "$out" != *'timed out after 1s'* ]]; then
+            printf '  [%s print_timeout] code=%s elapsed=%ss out=%s err=%s\n' "$tool" "$code" "$elapsed" "$out" "$err_text"; rc=1
+        fi
+    done
+    unset FAKE_AGY_MODE
+    return $rc
+}
+# (f2) same, but agy itself exits 0 after printing AGY_ERROR while a descendant holds the pipe.
+t_drain_cut_agy_error_exit0() {
+    command -v timeout >/dev/null 2>&1 || return 0
+    local tool rc=0
+    for tool in $(stream_tools); do
+        export FAKE_AGY_MODE=api_error FAKE_AGY_EXIT_CODE=0 FAKE_AGY_LEAVE_CHILD=1 FAKE_AGY_CHILD_PIDFILE="$CHILD_PIDFILE"
+        run_guarded "$tool" --timeout 1
+        kill_leftover_child
+        if [[ $code -ne 3 || "$out" != *'quota exceeded for the requested model'* ]]; then
+            printf '  [%s api_error] code=%s elapsed=%ss out=%s err=%s\n' "$tool" "$code" "$elapsed" "$out" "$err_text"; rc=1
+        fi
+        export FAKE_AGY_MODE=print_timeout FAKE_AGY_EXIT_CODE=0 FAKE_AGY_LEAVE_CHILD=1 FAKE_AGY_CHILD_PIDFILE="$CHILD_PIDFILE"
+        run_guarded "$tool" --timeout 1
+        kill_leftover_child
+        if [[ $code -ne 2 || "$out" != *'timed out after 1s'* ]]; then
+            printf '  [%s print_timeout] code=%s elapsed=%ss out=%s err=%s\n' "$tool" "$code" "$elapsed" "$out" "$err_text"; rc=1
+        fi
+    done
+    unset FAKE_AGY_MODE FAKE_AGY_EXIT_CODE
+    return $rc
+}
+# (g) a descendant that keeps writing to stdout cannot extend the wait beyond the grace.
+t_drain_child_keeps_writing() {
+    command -v timeout >/dev/null 2>&1 || return 0
+    local tool rc=0 body='writer body ascii'
+    for tool in $(stream_tools); do
+        export FAKE_AGY_OUTPUT="$body" FAKE_AGY_LEAVE_CHILD=1 FAKE_AGY_CHILD_WRITE=1 FAKE_AGY_CHILD_PIDFILE="$CHILD_PIDFILE"
+        run_guarded "$tool" --timeout 1
+        kill_leftover_child
+        if [[ $code -ne 0 || "$out" != "$body" || $elapsed -gt 10 || "$err_text" != *'stream drain cut after result'* ]]; then
+            printf '  [%s] code=%s elapsed=%ss out=%s err=%s\n' "$tool" "$code" "$elapsed" "$out" "$err_text"; rc=1
+        fi
+    done
+    return $rc
+}
+# (h) drained + AGY_ERROR while the parent timeout stops agy (124/137): classified by the AGY_ERROR reason.
+t_drain_agy_error_killed_by_timeout() {
+    command -v timeout >/dev/null 2>&1 || return 0
+    local tool rc=0
+    for tool in $(stream_tools); do
+        export FAKE_AGY_MODE=api_error FAKE_AGY_EXIT_DELAY=30
+        run_guarded "$tool" --timeout 1
+        kill_leftover_child
+        if [[ $code -ne 3 || "$out" != *'quota exceeded for the requested model'* || "$out" == *'timed out'* ]]; then
+            printf '  [%s api_error] code=%s elapsed=%ss out=%s err=%s\n' "$tool" "$code" "$elapsed" "$out" "$err_text"; rc=1
+        fi
+        export FAKE_AGY_MODE=print_timeout FAKE_AGY_PARTIAL=result FAKE_AGY_EXIT_DELAY=30
+        run_guarded "$tool" --timeout 1
+        unset FAKE_AGY_MODE
+        kill_leftover_child
+        if [[ $code -ne 2 || "$out" != $'partial answer\n[ANTIGRAVITY_WRAPPER_ERROR] agy CLI timed out after 1s'* ]]; then
+            printf '  [%s print_timeout] code=%s elapsed=%ss out=%s err=%s\n' "$tool" "$code" "$elapsed" "$out" "$err_text"; rc=1
+        fi
+    done
+    unset FAKE_AGY_MODE
+    return $rc
+}
+# (i) a very large --timeout (> 2^31-1 ms of parser deadline) must not make the timers fire at once.
+t_drain_huge_timeout() {
+    command -v timeout >/dev/null 2>&1 || return 0
+    local tool rc=0 body='huge timeout body'
+    for tool in $(stream_tools); do
+        export FAKE_AGY_OUTPUT="$body"
+        run_guarded "$tool" --timeout 2147484
+        kill_leftover_child
+        if [[ $code -ne 0 || "$out" != "$body" || $elapsed -gt 10 ]]; then
+            printf '  [%s] code=%s elapsed=%ss out=%s err=%s\n' "$tool" "$code" "$elapsed" "$out" "$err_text"; rc=1
+        fi
+    done
+    return $rc
+}
+# The default drain grace (KILL_GRACE=35) is announced on the info line (no need to wait it out).
+t_drain_grace_default_info() {
+    export FAKE_AGY_OUTPUT=ok
+    local e
+    e="$(PATH="$ROOT/bin:$PATH" bash "$WRAPPER" --prompt hi --timeout 7 2>&1 >/dev/null)" || return 1
+    [[ "$e" == *'kill_deadline=42s drain_grace=35s'* ]] || return 1
+    e="$(ANTIGRAVITY_WRAPPER_KILL_GRACE=4 PATH="$ROOT/bin:$PATH" bash "$WRAPPER" --prompt hi --timeout 7 2>&1 >/dev/null)" || return 1
+    [[ "$e" == *'kill_deadline=11s drain_grace=4s'* ]]
+}
 check stdin_is_not_argv t_stdin
 check expected_cli_arguments t_args
 check ordered_mixed_media_staging t_media
@@ -685,5 +893,16 @@ check status_timeout_body_before_sentinel t_status_timeout_body_before_sentinel
 check bom_json_response t_bom_json_response
 check text_mode_not_misclassified t_text_mode_not_misclassified
 check kill_grace_leading_zero t_kill_grace_leading_zero
+check drain_child_after_result t_drain_child_after_result
+check drain_child_no_result t_drain_child_no_result
+check drain_agy_lingers_after_result t_drain_agy_lingers_after_result
+check drain_late_write_nonzero t_drain_late_write_nonzero
+check drain_cut_print_timeout_result t_drain_cut_print_timeout_result
+check drain_cut_agy_error_keeps_exit t_drain_cut_agy_error_keeps_exit
+check drain_cut_agy_error_exit0 t_drain_cut_agy_error_exit0
+check drain_child_keeps_writing t_drain_child_keeps_writing
+check drain_agy_error_killed_by_timeout t_drain_agy_error_killed_by_timeout
+check drain_huge_timeout t_drain_huge_timeout
+check drain_grace_default_info t_drain_grace_default_info
 printf 'Passed: %d / %d\n' "$passed" "$total"
 [[ "$passed" -eq "$total" ]]

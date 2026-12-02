@@ -28,6 +28,19 @@ if ($env:ANTIGRAVITY_WRAPPER_KILL_GRACE) {
     }
     $KillGraceSeconds = [int]$env:ANTIGRAVITY_WRAPPER_KILL_GRACE
 }
+# Once agy has exited, stdout/stderr are still read for at most this many seconds: a descendant of agy
+# that inherited the pipes can keep them open (so EOF never comes) long after agy is gone. The remaining
+# output is then abandoned (the leftover process itself is not stopped). It exists as an env override
+# (integer seconds, 0-3600) so tests can shorten it.
+$ExitDrainGraceSeconds = 5
+if ($env:ANTIGRAVITY_WRAPPER_EXIT_DRAIN_GRACE) {
+    if ($env:ANTIGRAVITY_WRAPPER_EXIT_DRAIN_GRACE -notmatch '^(0|[1-9][0-9]{0,3})$' -or [int]$env:ANTIGRAVITY_WRAPPER_EXIT_DRAIN_GRACE -gt 3600) {
+        [Console]::Error.WriteLine("Error: ANTIGRAVITY_WRAPPER_EXIT_DRAIN_GRACE must be an integer from 0 to 3600.")
+        Write-Output "[ANTIGRAVITY_WRAPPER_ERROR] ANTIGRAVITY_WRAPPER_EXIT_DRAIN_GRACE must be an integer from 0 to 3600."
+        exit 1
+    }
+    $ExitDrainGraceSeconds = [int]$env:ANTIGRAVITY_WRAPPER_EXIT_DRAIN_GRACE
+}
 $ConfigRoot = if ($env:USERPROFILE) { Join-Path $env:USERPROFILE ".agents\add_antigravitycli" } else { Join-Path $HOME ".agents/add_antigravitycli" }
 $ConfigFile = if ($env:ANTIGRAVITY_WRAPPER_CONFIG) { $env:ANTIGRAVITY_WRAPPER_CONFIG } else { Join-Path $ConfigRoot "antigravity-wrapper.conf" }
 $ModelRegex = '^[A-Za-z0-9._:/-]+$'
@@ -280,7 +293,31 @@ try {
     $process = [Diagnostics.Process]::Start($info)
     $writer = New-Object IO.StreamWriter($process.StandardInput.BaseStream, (New-Object Text.UTF8Encoding($false)))
     $writer.Write($inputText); $writer.Close()
-    $stderrTask = $process.StandardError.ReadToEndAsync()
+    # stderr is read in chunks and accumulated (never ReadToEnd): when a leftover descendant keeps the pipe
+    # open, everything read up to the cut (e.g. the AGY_ERROR line) is still available for classification.
+    $stderrBuf = New-Object Text.StringBuilder
+    $stderrChars = New-Object char[] 8192
+    $stderrEof = $false
+    $stderrTask = $process.StandardError.ReadAsync($stderrChars, 0, $stderrChars.Length)
+    # Pump-Stderr consumes at most ONE completed chunk per call, so a descendant writing as fast as it can
+    # never keeps the caller from getting back to its deadline checks. With -AllowNew:$false (grace used up)
+    # no further read is started. The buffer keeps only the last $stderrCap characters (the AGY_ERROR line is
+    # written last); older output is dropped and reported once.
+    $stderrCap = 1048576
+    $stderrTrimmed = $false
+    function Pump-Stderr([bool]$AllowNew = $true) {
+        if ($script:stderrEof -or $null -eq $script:stderrTask -or -not $script:stderrTask.IsCompleted) { return }
+        $n = 0
+        try { $n = $script:stderrTask.Result } catch { $n = 0 }
+        $script:stderrTask = $null
+        if ($n -le 0) { $script:stderrEof = $true; return }
+        [void]$script:stderrBuf.Append($script:stderrChars, 0, $n)
+        if ($script:stderrBuf.Length -gt $script:stderrCap) {
+            [void]$script:stderrBuf.Remove(0, $script:stderrBuf.Length - $script:stderrCap)
+            $script:stderrTrimmed = $true
+        }
+        if ($AllowNew) { $script:stderrTask = $process.StandardError.ReadAsync($script:stderrChars, 0, $script:stderrChars.Length) }
+    }
 
     Add-Type -AssemblyName System.Web.Extensions
     $ser = New-Object System.Web.Script.Serialization.JavaScriptSerializer
@@ -318,22 +355,52 @@ try {
         else { [void]$script:deltaMd5.TransformBlock($bytes, 0, $bytes.Length, $null, 0) }
     }
 
-    while ($true) {
-        $remainingMs = [int]([Math]::Max(0, ($deadline - [DateTime]::UtcNow).TotalMilliseconds))
-        if ($remainingMs -le 0) {
-            if ($process.HasExited) { break }
-            $timedOut = $true; break
-        }
-        $lineTask = $process.StandardOutput.ReadLineAsync()
-        if (-not $lineTask.Wait($remainingMs)) {
-            if ($lineTask.IsCompleted -or $process.HasExited) {
-                if ($lineTask.IsCompleted) { $line = $lineTask.Result } else { break }
-            } else {
-                $timedOut = $true; break
+    # Each wait is sliced (max 1s) so agy's exit is noticed even while a leftover descendant keeps the pipes
+    # open. The grace ($ExitDrainGraceSeconds, shared by stdout and stderr) is counted from the moment the
+    # exit is noticed. Once it has run out, NO new read is started; a read that already completed is still
+    # processed (so data that arrived in time is not lost), then reading stops and the pending task is
+    # observed later. With a grace of 0 reading stops right after the exit is detected.
+    function Observe-LaterFault($PendingTask) {
+        if ($null -eq $PendingTask -or $PendingTask.IsCompleted) { return }
+        try {
+            if (-not ("AntigravityTaskObserver" -as [type])) {
+                Add-Type -TypeDefinition 'public static class AntigravityTaskObserver { public static void Observe(System.Threading.Tasks.Task t) { t.ContinueWith(x => { var e = x.Exception; }, System.Threading.Tasks.TaskContinuationOptions.OnlyOnFaulted); } }'
             }
-        } else {
-            $line = $lineTask.Result
+            [AntigravityTaskObserver]::Observe($PendingTask)
+        } catch { }
+    }
+    $exitSeenAt = $null
+    $streamCut = $false
+    $killedAfterResult = $false
+    $lineTask = $null
+    while ($true) {
+        if ($null -eq $exitSeenAt -and $process.HasExited) { $exitSeenAt = [DateTime]::UtcNow }
+        # [double]: a huge -Timeout would overflow an [int] millisecond count.
+        $remainingMs = [Math]::Max(0.0, ($deadline - [DateTime]::UtcNow).TotalMilliseconds)
+        # Parent deadline reached while agy is still running: with a result in hand that result decides (as
+        # in the sh wrapper), otherwise it is a timeout. If agy has already exited, fall through and collect
+        # what is still readable within the grace instead.
+        if ($remainingMs -le 0 -and $null -eq $exitSeenAt) {
+            if ($anyResultEvent) { $killedAfterResult = $true } else { $timedOut = $true }
+            break
         }
+        $drainLeftMs = [int]::MaxValue
+        if ($null -ne $exitSeenAt) {
+            $drainLeftMs = [int]([Math]::Max(0, ($exitSeenAt.AddSeconds($ExitDrainGraceSeconds) - [DateTime]::UtcNow).TotalMilliseconds))
+        }
+        Pump-Stderr ($drainLeftMs -gt 0)
+        if ($drainLeftMs -le 0 -and ($null -eq $lineTask -or -not $lineTask.IsCompleted)) { $streamCut = $true; break }
+        if ($null -eq $lineTask) { $lineTask = $process.StandardOutput.ReadLineAsync() }
+        if (-not $lineTask.IsCompleted) {
+            $waitMs = [Math]::Min([Math]::Max($remainingMs, 1), 1000)
+            if ($null -ne $exitSeenAt) { $waitMs = [Math]::Min($waitMs, $drainLeftMs) }
+            $waitFor = @($lineTask)
+            if ($null -ne $stderrTask) { $waitFor += $stderrTask }
+            [void][Threading.Tasks.Task]::WaitAny([Threading.Tasks.Task[]]$waitFor, [int]$waitMs)
+            if (-not $lineTask.IsCompleted) { continue }
+        }
+        $line = $lineTask.Result
+        $lineTask = $null
         if ($null -eq $line) { break }
         if ($line.Length -eq 0) { continue }
         if ($firstLine) {
@@ -418,18 +485,70 @@ try {
         }
     }
 
+    # WaitForExit() without a timeout also waits for EOF on the redirected streams, which a leftover
+    # descendant may never deliver: always use the bounded overload after a kill.
     if ($timedOut) {
         & taskkill /T /F /PID $process.Id 2>$null | Out-Null
-        $process.WaitForExit()
+        [void]$process.WaitForExit(5000)
+        Observe-LaterFault $lineTask
+        Observe-LaterFault $stderrTask
         Fail 2 "agy timed out after ${Timeout}s"
     }
-    $remainingMs = [int]([Math]::Max(0, ($deadline - [DateTime]::UtcNow).TotalMilliseconds))
-    if (-not $process.WaitForExit($remainingMs)) {
+    if (-not $killedAfterResult) {
+        # stdout reached EOF (or was cut) but agy may still be running: wait for it up to the parent deadline.
+        # The wait is sliced and stderr keeps being read meanwhile, so agy cannot block on a full stderr pipe
+        # while it shuts down.
+        while (-not $process.HasExited) {
+            $remainingMs = [Math]::Max(0.0, ($deadline - [DateTime]::UtcNow).TotalMilliseconds)
+            if ($remainingMs -le 0) { break }
+            Pump-Stderr
+            if ($null -ne $stderrTask -and -not $stderrTask.IsCompleted) {
+                [void][Threading.Tasks.Task]::WaitAny([Threading.Tasks.Task[]]@($stderrTask), [int][Math]::Min($remainingMs, 200))
+            } elseif ($null -eq $stderrTask) {
+                [void]$process.WaitForExit([int][Math]::Min($remainingMs, 200))
+            }
+        }
+        if ($process.HasExited -and $null -eq $exitSeenAt) { $exitSeenAt = [DateTime]::UtcNow }
+        if (-not $process.HasExited) {
+            if ($anyResultEvent) { $killedAfterResult = $true }
+            else {
+                & taskkill /T /F /PID $process.Id 2>$null | Out-Null
+                [void]$process.WaitForExit(5000)
+                Observe-LaterFault $lineTask
+                Observe-LaterFault $stderrTask
+                Fail 2 "agy timed out after ${Timeout}s"
+            }
+        }
+    }
+    if ($killedAfterResult) {
         & taskkill /T /F /PID $process.Id 2>$null | Out-Null
-        $process.WaitForExit()
-        Fail 2 "agy timed out after ${Timeout}s"
+        [void]$process.WaitForExit(5000)
     }
-    $stderr = $stderrTask.Result
+    if ($null -eq $exitSeenAt) { $exitSeenAt = [DateTime]::UtcNow }
+    # The pending read tasks are abandoned when output is cut: make sure a later fault is observed (never
+    # unobserved) without touching the streams (disposing them while a read is pending could block).
+    Observe-LaterFault $lineTask
+    if ($streamCut) {
+        [Console]::Error.WriteLine("ANTIGRAVITY: stdout drain cut ${ExitDrainGraceSeconds}s after agy exit (a leftover process may still hold the pipe)")
+    }
+    # stderr: keep reading (the grace is shared with stdout and counted from the exit). What was read until
+    # the cut is kept and used for classification; only the wait for EOF is bounded.
+    # Same rule as stdout: after the grace no new read is started, only an already completed one is consumed.
+    $stderrEndAt = $exitSeenAt.AddSeconds($ExitDrainGraceSeconds)
+    while (-not $stderrEof -and $null -ne $stderrTask) {
+        $leftMs = [int]([Math]::Max(0, ($stderrEndAt - [DateTime]::UtcNow).TotalMilliseconds))
+        Pump-Stderr ($leftMs -gt 0)
+        if ($stderrEof -or $null -eq $stderrTask -or $leftMs -le 0) { break }
+        [void][Threading.Tasks.Task]::WaitAny([Threading.Tasks.Task[]]@($stderrTask), [int][Math]::Min($leftMs, 1000))
+    }
+    if (-not $stderrEof) {
+        Observe-LaterFault $stderrTask
+        [Console]::Error.WriteLine("ANTIGRAVITY: stderr drain timed out ${ExitDrainGraceSeconds}s after agy exit (kept $($stderrBuf.Length) chars read so far)")
+    }
+    if ($stderrTrimmed) {
+        [Console]::Error.WriteLine("ANTIGRAVITY: stderr output exceeded $stderrCap chars; only the last part was kept")
+    }
+    $stderr = $stderrBuf.ToString()
 
     # agy 1.5+: a --print-timeout cutoff ends with exit 3, an `AGY_ERROR: {json}` stderr line and a
     # result event whose finished_reason is "print_timeout". Normalize it to the wrapper's timeout
@@ -455,7 +574,21 @@ try {
         if ($resultObj.ContainsKey('finished_reason') -and $null -ne $resultObj['finished_reason']) { $finishedReason = [string]$resultObj['finished_reason'] }
         if ($resultObj.ContainsKey('error') -and $null -ne $resultObj['error']) { $resultErrorText = ([string]$resultObj['error'] -replace '[\r\n]+', ' ') }
     }
-    if ($finishedReason -eq "print_timeout" -or ($process.ExitCode -eq 3 -and $agyReason -eq "print_timeout")) {
+    $agyExit = 0
+    try { $agyExit = $process.ExitCode } catch { $agyExit = 1 }
+    if ($killedAfterResult) {
+        # agy kept running after its result event and was stopped at the parent deadline: like the sh wrapper,
+        # the result decides (an AGY_ERROR line still means a real agy-side failure and keeps the status).
+        [Console]::Error.WriteLine("ANTIGRAVITY: stream drain cut after result (agy exit $agyExit)")
+        # (the kill status is meaningless; AGY_ERROR means agy's own exit-3 class: print_timeout -> 2, else 3)
+        if ($agyErrorLine) { $agyExit = 3 } else { $agyExit = 0 }
+    } elseif (($streamCut -or -not $stderrEof) -and $agyErrorLine) {
+        # Output was cut at the grace (stdout and/or stderr still held by a leftover process) and agy reported
+        # a real failure via AGY_ERROR: classify by its reason whatever the exit status was (0 included),
+        # the same rule as the sh wrapper's drained case.
+        $agyExit = 3
+    }
+    if ($finishedReason -eq "print_timeout" -or ($agyExit -eq 3 -and $agyReason -eq "print_timeout")) {
         # A partial response that only exists in result.response (no text_delta) is written to stdout
         # first, so the sentinel line always follows the body.
         if (-not $anyDelta -and $resultObj -is [Collections.Generic.IDictionary[string,object]] -and $resultObj.ContainsKey('response') -and $null -ne $resultObj['response'] -and -not [string]::IsNullOrWhiteSpace([string]$resultObj['response'])) {
@@ -467,7 +600,7 @@ try {
         }
         Fail 2 "agy timed out after ${Timeout}s"
     }
-    if ($process.ExitCode -ne 0) {
+    if ($agyExit -ne 0) {
         $detail = if ($agyErrorLine) {
             if ($agyShortError) {
                 $meta = @()
@@ -477,7 +610,7 @@ try {
             } else { $agyErrorLine }
         } else { $stderr.Trim() }
         if ($finishedReason) { $detail += " (finished_reason=$finishedReason$(if ($resultErrorText) { ": $resultErrorText" }))" }
-        Fail $process.ExitCode "agy exited with status $($process.ExitCode). $detail"
+        Fail $agyExit "agy exited with status $agyExit. $detail"
     }
 
     $snippet = $rawSnippet.ToString()
@@ -575,7 +708,8 @@ try {
         }
         [Console]::Out.Flush()
     }
-    if ($OwnedSettingsFile) { Remove-Item -LiteralPath $OwnedSettingsFile -Force; $OwnedSettingsFile = "" }
-    if ($OwnedMediaDir) { Remove-Item -LiteralPath $OwnedMediaDir -Recurse -Force; $OwnedMediaDir = "" }
-    if ($OwnedWorkDir) { Remove-Item -LiteralPath $OwnedWorkDir -Recurse -Force; $OwnedWorkDir = "" }
+    # Best-effort: a leftover descendant of agy may still hold its working directory open.
+    if ($OwnedSettingsFile) { Remove-Item -LiteralPath $OwnedSettingsFile -Force -ErrorAction SilentlyContinue; $OwnedSettingsFile = "" }
+    if ($OwnedMediaDir) { Remove-Item -LiteralPath $OwnedMediaDir -Recurse -Force -ErrorAction SilentlyContinue; $OwnedMediaDir = "" }
+    if ($OwnedWorkDir) { Remove-Item -LiteralPath $OwnedWorkDir -Recurse -Force -ErrorAction SilentlyContinue; $OwnedWorkDir = "" }
 } catch { Fail 1 $_.Exception.Message }

@@ -487,6 +487,150 @@ try {
         Remove-Item Env:FAKE_MODE,Env:FAKE_EXIT_DELAY -ErrorAction SilentlyContinue
         if($r.Code-ne 0-or$r.Out-notmatch'fake response'){throw "exit $($r.Code): $($r.Out)`n$($r.Err)"}
     }
+    # Issue #31: a descendant of agy keeps stdout and/or stderr open after agy (and its output) is done.
+    # The wrapper must finish within the exit-drain grace instead of waiting for the pipe (deadline /
+    # forever). The leftover child sleeps 30s, so any wait on it shows up as elapsed > 20s.
+    foreach($leave in @("stdout","stderr","both")){
+        Case "leftover child holding $leave does not stall the wrapper" {
+            $pidFile=Join-Path $Root "leftover_$leave.pid"
+            $env:FAKE_MODE="success"; $env:FAKE_LEAVE_CHILD=$leave; $env:FAKE_CHILD_PIDFILE=$pidFile
+            $env:ANTIGRAVITY_WRAPPER_EXIT_DRAIN_GRACE="2"; $env:ANTIGRAVITY_WRAPPER_KILL_GRACE="30"
+            # Not RunSplit: Start-Process -Wait also waits for the leftover descendant, which would hide the
+            # very delay under test. Poll the wrapper process itself instead.
+            $outFile=Join-Path $Root "leftover_out_$leave.txt"; $errFile=Join-Path $Root "leftover_err_$leave.txt"
+            $sw=[Diagnostics.Stopwatch]::StartNew()
+            try {
+                $allArgs=@("-NoProfile","-ExecutionPolicy","Bypass","-File",$Wrapper,"-Prompt","x","-Timeout","20")
+                $p=Start-Process -FilePath "powershell" -ArgumentList $allArgs -RedirectStandardOutput $outFile -RedirectStandardError $errFile -PassThru -NoNewWindow
+                $null = $p.Handle   # keep the handle so ExitCode is readable after the wait
+                if(-not $p.WaitForExit(45000)){ Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue; throw "wrapper still running after 45s (waiting for the leftover child)" }
+                $sw.Stop()
+                $r=@{Code=$p.ExitCode; Out=(Get-Content -LiteralPath $outFile -Raw -Encoding UTF8); Err=(Get-Content -LiteralPath $errFile -Raw -Encoding UTF8)}
+            } finally {
+                Remove-Item Env:FAKE_LEAVE_CHILD,Env:FAKE_CHILD_PIDFILE,Env:ANTIGRAVITY_WRAPPER_EXIT_DRAIN_GRACE,Env:ANTIGRAVITY_WRAPPER_KILL_GRACE -ErrorAction SilentlyContinue
+                if(Test-Path -LiteralPath $pidFile){
+                    $childPid=[int](Get-Content -LiteralPath $pidFile -Raw)
+                    Stop-Process -Id $childPid -Force -ErrorAction SilentlyContinue
+                    Remove-Item -LiteralPath $pidFile -ErrorAction SilentlyContinue
+                }
+            }
+            if($r.Code-ne 0-or$r.Out-notmatch'fake response'){throw "exit $($r.Code): $($r.Out)`n$($r.Err)"}
+            if($sw.Elapsed.TotalSeconds-gt 20){throw "took $($sw.Elapsed.TotalSeconds)s (waited for the leftover child)"}
+            # Each diagnostic appears exactly for the streams the leftover child really holds.
+            $wantOut = ($leave -ne "stderr"); $wantErr = ($leave -ne "stdout")
+            if(($r.Err-match'stdout drain cut') -ne $wantOut){throw "stdout drain diagnostic mismatch (want $wantOut): $($r.Err)"}
+            if(($r.Err-match'stderr drain timed out') -ne $wantErr){throw "stderr drain diagnostic mismatch (want $wantErr): $($r.Err)"}
+        }
+    }
+    # Polled runner (not Start-Process -Wait, which also waits for leftover descendants): returns the wrapper's
+    # exit code/stdout/stderr and the elapsed seconds; stops the leftover child recorded in $pidFile.
+    function RunPolled([string[]]$Arguments,[string]$Tag,[string]$PidFile) {
+        $outFile=Join-Path $Root "polled_out_$Tag.txt"; $errFile=Join-Path $Root "polled_err_$Tag.txt"
+        $sw=[Diagnostics.Stopwatch]::StartNew()
+        try {
+            $allArgs=@("-NoProfile","-ExecutionPolicy","Bypass","-File",$Wrapper)+$Arguments
+            $p=Start-Process -FilePath "powershell" -ArgumentList $allArgs -RedirectStandardOutput $outFile -RedirectStandardError $errFile -PassThru -NoNewWindow
+            $null = $p.Handle
+            if(-not $p.WaitForExit(45000)){ Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue; throw "wrapper still running after 45s" }
+            $sw.Stop()
+            return @{Code=$p.ExitCode; Out=(Get-Content -LiteralPath $outFile -Raw -Encoding UTF8); Err=(Get-Content -LiteralPath $errFile -Raw -Encoding UTF8); Elapsed=$sw.Elapsed.TotalSeconds}
+        } finally {
+            if($PidFile -and (Test-Path -LiteralPath $PidFile)){
+                Stop-Process -Id ([int](Get-Content -LiteralPath $PidFile -Raw)) -Force -ErrorAction SilentlyContinue
+                Remove-Item -LiteralPath $PidFile -ErrorAction SilentlyContinue
+            }
+        }
+    }
+    function ClearLeftoverEnv { Remove-Item Env:FAKE_LEAVE_CHILD,Env:FAKE_CHILD_PIDFILE,Env:FAKE_CHILD_WRITE,Env:FAKE_LINGER,Env:ANTIGRAVITY_WRAPPER_EXIT_DRAIN_GRACE,Env:ANTIGRAVITY_WRAPPER_KILL_GRACE -ErrorAction SilentlyContinue }
+    Case "leftover child that keeps writing does not extend the drain" {
+        $pidFile=Join-Path $Root "writer.pid"
+        $env:FAKE_MODE="success"; $env:FAKE_LEAVE_CHILD="both"; $env:FAKE_CHILD_WRITE="1"; $env:FAKE_CHILD_PIDFILE=$pidFile
+        $env:ANTIGRAVITY_WRAPPER_EXIT_DRAIN_GRACE="2"; $env:ANTIGRAVITY_WRAPPER_KILL_GRACE="30"
+        try { $r=RunPolled @("-Prompt","x","-Timeout","20") "writer" $pidFile } finally { ClearLeftoverEnv }
+        if($r.Code-ne 0-or$r.Out-notmatch'fake response'){throw "exit $($r.Code): $($r.Out)`n$($r.Err)"}
+        if($r.Elapsed-gt 22){throw "took $($r.Elapsed)s (kept reading the writing child)"}
+        if($r.Err-notmatch'stdout drain cut'){throw "missing diagnostic: $($r.Err)"}
+    }
+    Case "grace 0 cuts right after the exit" {
+        $pidFile=Join-Path $Root "zero.pid"
+        $env:FAKE_MODE="success"; $env:FAKE_LEAVE_CHILD="both"; $env:FAKE_CHILD_PIDFILE=$pidFile
+        $env:ANTIGRAVITY_WRAPPER_EXIT_DRAIN_GRACE="0"; $env:ANTIGRAVITY_WRAPPER_KILL_GRACE="30"
+        try { $r=RunPolled @("-Prompt","x","-Timeout","20") "zero" $pidFile } finally { ClearLeftoverEnv }
+        if($r.Elapsed-gt 22){throw "took $($r.Elapsed)s"}
+        if($r.Err-notmatch'stdout drain cut 0s'){throw "missing zero-grace cut: $($r.Err)"}
+    }
+    foreach($mode in @("api_error","print_timeout")){
+        Case "AGY_ERROR kept when a descendant holds stderr ($mode)" {
+            $pidFile=Join-Path $Root "agyerr_$mode.pid"
+            $env:FAKE_MODE=$mode; $env:FAKE_LEAVE_CHILD="stderr"; $env:FAKE_CHILD_PIDFILE=$pidFile
+            $env:ANTIGRAVITY_WRAPPER_EXIT_DRAIN_GRACE="2"; $env:ANTIGRAVITY_WRAPPER_KILL_GRACE="30"
+            try { $r=RunPolled @("-Prompt","x","-Timeout","20") "agyerr_$mode" $pidFile } finally { ClearLeftoverEnv; Remove-Item Env:FAKE_MODE -ErrorAction SilentlyContinue }
+            if($r.Elapsed-gt 22){throw "took $($r.Elapsed)s"}
+            if($r.Err-notmatch'stderr drain timed out'){throw "stderr was not held: $($r.Err)"}
+            if($mode-eq"api_error"){
+                if($r.Code-ne 3-or$r.Out-notmatch'quota exceeded for the requested model'-or$r.Out-notmatch'retryable=true'){throw "exit $($r.Code): $($r.Out)`n$($r.Err)"}
+            } else {
+                if($r.Code-ne 2-or$r.Out-notmatch'timed out'){throw "exit $($r.Code): $($r.Out)`n$($r.Err)"}
+            }
+        }
+    }
+    Case "descendant flooding stderr without newlines does not extend the drain" {
+        $pidFile=Join-Path $Root "flood.pid"
+        $env:FAKE_MODE="success"; $env:FAKE_LEAVE_CHILD="stderr"; $env:FAKE_CHILD_FLOOD="1"; $env:FAKE_CHILD_PIDFILE=$pidFile
+        $env:ANTIGRAVITY_WRAPPER_EXIT_DRAIN_GRACE="2"; $env:ANTIGRAVITY_WRAPPER_KILL_GRACE="30"
+        try { $r=RunPolled @("-Prompt","x","-Timeout","20") "flood" $pidFile } finally { ClearLeftoverEnv; Remove-Item Env:FAKE_CHILD_FLOOD -ErrorAction SilentlyContinue }
+        if($r.Code-ne 0-or$r.Out-notmatch'fake response'){throw "exit $($r.Code): $($r.Out)`n$($r.Err)"}
+        if($r.Elapsed-gt 20){throw "took $($r.Elapsed)s (kept reading the flooding child)"}
+        if($r.Err-notmatch'stderr drain timed out'){throw "missing diagnostic: $($r.Err)"}
+    }
+    foreach($mode in @("api_error","print_timeout")){
+        Case "agy killed at the parent deadline after the result keeps AGY_ERROR classification ($mode)" {
+            $env:FAKE_MODE=$mode; $env:FAKE_LINGER="40"; $env:ANTIGRAVITY_WRAPPER_KILL_GRACE="2"
+            try { $r=RunPolled @("-Prompt","x","-Timeout","2") "lingerr_$mode" "" } finally { ClearLeftoverEnv; Remove-Item Env:FAKE_MODE -ErrorAction SilentlyContinue }
+            if($r.Elapsed-gt 30){throw "took $($r.Elapsed)s"}
+            if($mode-eq"api_error"){
+                if($r.Code-ne 3-or$r.Out-notmatch'quota exceeded for the requested model'){throw "exit $($r.Code): $($r.Out)`n$($r.Err)"}
+            } else {
+                if($r.Code-ne 2-or$r.Out-notmatch'timed out'){throw "exit $($r.Code): $($r.Out)`n$($r.Err)"}
+            }
+        }
+    }
+    foreach($mode in @("api_error","print_timeout")){
+        Case "AGY_ERROR with agy exit 0 and a descendant holding stderr is classified ($mode)" {
+            $pidFile=Join-Path $Root "agyerr0_$mode.pid"
+            $env:FAKE_MODE=$mode; $env:FAKE_EXIT_CODE="0"; $env:FAKE_LEAVE_CHILD="stderr"; $env:FAKE_CHILD_PIDFILE=$pidFile
+            $env:ANTIGRAVITY_WRAPPER_EXIT_DRAIN_GRACE="2"; $env:ANTIGRAVITY_WRAPPER_KILL_GRACE="30"
+            try { $r=RunPolled @("-Prompt","x","-Timeout","20") "agyerr0_$mode" $pidFile } finally { ClearLeftoverEnv; Remove-Item Env:FAKE_MODE,Env:FAKE_EXIT_CODE -ErrorAction SilentlyContinue }
+            if($r.Elapsed-gt 22){throw "took $($r.Elapsed)s"}
+            if($r.Err-notmatch'stderr drain timed out'){throw "stderr was not held: $($r.Err)"}
+            if($mode-eq"api_error"){
+                if($r.Code-ne 3-or$r.Out-notmatch'quota exceeded for the requested model'){throw "exit $($r.Code): $($r.Out)`n$($r.Err)"}
+            } else {
+                if($r.Code-ne 2-or$r.Out-notmatch'timed out'){throw "exit $($r.Code): $($r.Out)`n$($r.Err)"}
+            }
+        }
+    }
+    Case "huge -Timeout does not overflow" {
+        $env:FAKE_MODE="success"
+        try { $r=RunPolled @("-Prompt","x","-Timeout","2147484") "huge" "" } finally { ClearLeftoverEnv }
+        if($r.Code-ne 0-or$r.Out-notmatch'fake response'){throw "exit $($r.Code): $($r.Out)`n$($r.Err)"}
+    }
+    Case "agy still running after the result is stopped at the parent deadline: result decides" {
+        $env:FAKE_MODE="success"; $env:FAKE_LINGER="40"
+        $env:ANTIGRAVITY_WRAPPER_KILL_GRACE="2"
+        try { $r=RunPolled @("-Prompt","x","-Timeout","2") "linger" "" } finally { ClearLeftoverEnv }
+        if($r.Code-ne 0-or$r.Out-notmatch'fake response'){throw "exit $($r.Code): $($r.Out)`n$($r.Err)"}
+        if($r.Elapsed-gt 30){throw "took $($r.Elapsed)s"}
+        if($r.Err-notmatch'stream drain cut after result \(agy exit'){throw "missing diagnostic: $($r.Err)"}
+    }
+    Case "exit drain grace env validation" {
+        $env:FAKE_MODE="success"
+        foreach($g in @("abc","-1","3601","08")){
+            $env:ANTIGRAVITY_WRAPPER_EXIT_DRAIN_GRACE=$g
+            try { $r=Run @("-Prompt","x") } finally { Remove-Item Env:ANTIGRAVITY_WRAPPER_EXIT_DRAIN_GRACE -ErrorAction SilentlyContinue }
+            if($r.Code-ne 1-or$r.Text-notmatch'EXIT_DRAIN_GRACE'){throw "grace '$g' not rejected: $($r.Text)"}
+        }
+    }
 } finally {
     $env:PATH=$oldPath; Remove-Item Env:ANTIGRAVITY_WRAPPER_MODEL -ErrorAction SilentlyContinue
     Remove-Item Env:ANTIGRAVITY_WRAPPER_CONFIG -ErrorAction SilentlyContinue
