@@ -472,6 +472,14 @@ try {
         try { $r=RunSplit @("-Prompt","x","-Timeout","7") } finally { Remove-Item Env:ANTIGRAVITY_WRAPPER_KILL_GRACE -ErrorAction SilentlyContinue }
         if($r.Code-ne 0-or$r.Err-notmatch'kill_deadline=3607s'){throw "3600 should be accepted: $($r.Err)"}
     }
+    Case "kill grace leading zeros rejected" {
+        $env:FAKE_MODE="success"
+        foreach($g in @("08","010","00","0035")){
+            $env:ANTIGRAVITY_WRAPPER_KILL_GRACE=$g
+            try { $r=Run @("-Prompt","x") } finally { Remove-Item Env:ANTIGRAVITY_WRAPPER_KILL_GRACE -ErrorAction SilentlyContinue }
+            if($r.Code-ne 1-or$r.Text-notmatch'0 to 3600'){throw "grace '$g' not rejected: $($r.Text)"}
+        }
+    }
     Case "result followed by slow exit is not killed (default grace)" {
         # Timeout 2s, agy lingers 4s after the result: past Timeout but within the default +35s grace.
         $env:FAKE_MODE="late_exit"; $env:FAKE_EXIT_DELAY="4"

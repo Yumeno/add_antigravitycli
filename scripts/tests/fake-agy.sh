@@ -326,19 +326,24 @@ main();
 emit_exit_three() {
     local reason="$1" short="$2" fin="$3" status="$4" retryable="$5" partial=""
     [[ -z "${FAKE_AGY_SHORT_ERROR_FILE:-}" ]] || short="$(cat "$FAKE_AGY_SHORT_ERROR_FILE")"
-    [[ "${FAKE_AGY_PARTIAL:-}" != 1 ]] || partial="partial answer"
+    # FAKE_AGY_PARTIAL=1: streamed text_delta (+ result.response); =result: result.response only.
+    [[ "${FAKE_AGY_PARTIAL:-}" != 1 && "${FAKE_AGY_PARTIAL:-}" != result ]] || partial="partial answer"
     if [[ "$use_stream" -eq 1 ]]; then
         printf '%s\n' '{"event":"init","conversation_id":"fake","init":{}}'
-        [[ -z "$partial" ]] || printf '%s\n' '{"event":"step_update","step_update":{"conversation_id":"fake","step_index":1,"state":"ACTIVE","step_type":"agent_response","text_delta":"partial answer"}}'
+        [[ "$partial" != "partial answer" || "${FAKE_AGY_PARTIAL:-}" != 1 ]] || printf '%s\n' '{"event":"step_update","step_update":{"conversation_id":"fake","step_index":1,"state":"ACTIVE","step_type":"agent_response","text_delta":"partial answer"}}'
     fi
     [[ "$reason" != print_timeout ]] || printf '%s\n' '[agy] print timeout after 8s with turn in progress; returning partial output' >&2
     printf 'error: %s\n' "$short" >&2
     printf 'AGY_ERROR: {"short_error":"%s","status":"%s","retryable":%s,"reason":"%s"}\n' "$short" "$status" "$retryable" "$reason" >&2
     local result
     result="{\"conversation_id\":\"fake\",\"status\":\"ERROR\",\"response\":\"$partial\",\"error\":\"$short\",\"duration_seconds\":0,\"num_turns\":1,\"usage\":{},\"finished_reason\":\"$fin\"}"
-    if [[ "$use_stream" -eq 1 ]]; then printf '{"event":"result","result":%s}\n' "$result"; else printf '%s\n' "$result"; fi
+    if [[ "$use_stream" -eq 1 ]]; then printf '{"event":"result","result":%s}\n'  "$result"
+    else
+        [[ "${FAKE_AGY_BOM:-}" != 1 ]] || printf '\xEF\xBB\xBF'
+        printf '%s\n' "$result"
+    fi
     [[ -z "${FAKE_AGY_EXIT_DELAY:-}" ]] || sleep "$FAKE_AGY_EXIT_DELAY"
-    exit 3
+    exit "${FAKE_AGY_EXIT_CODE:-3}"
 }
 case "${FAKE_AGY_MODE:-}" in
     print_timeout) emit_exit_three print_timeout 'print timeout after 8s with the turn still in progress; the response is partial' print_timeout DEADLINE_EXCEEDED false ;;

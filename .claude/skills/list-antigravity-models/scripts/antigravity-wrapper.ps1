@@ -21,7 +21,7 @@ $ErrorSentinel = "[ANTIGRAVITY_WRAPPER_ERROR]"
 # ANTIGRAVITY_WRAPPER_KILL_GRACE overrides it (integer seconds, 0-3600); it exists so tests can shorten it.
 $KillGraceSeconds = 35
 if ($env:ANTIGRAVITY_WRAPPER_KILL_GRACE) {
-    if ($env:ANTIGRAVITY_WRAPPER_KILL_GRACE -notmatch '^[0-9]{1,4}$' -or [int]$env:ANTIGRAVITY_WRAPPER_KILL_GRACE -gt 3600) {
+    if ($env:ANTIGRAVITY_WRAPPER_KILL_GRACE -notmatch '^(0|[1-9][0-9]{0,3})$' -or [int]$env:ANTIGRAVITY_WRAPPER_KILL_GRACE -gt 3600) {
         [Console]::Error.WriteLine("Error: ANTIGRAVITY_WRAPPER_KILL_GRACE must be an integer from 0 to 3600.")
         Write-Output "[ANTIGRAVITY_WRAPPER_ERROR] ANTIGRAVITY_WRAPPER_KILL_GRACE must be an integer from 0 to 3600."
         exit 1

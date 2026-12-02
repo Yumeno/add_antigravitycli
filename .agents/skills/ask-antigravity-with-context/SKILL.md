@@ -40,7 +40,7 @@ bash "<解決したscripts>/antigravity-wrapper.sh" --prompt "順番に比較し
 5. 失敗sentinelは回答と区別する。`[ANTIGRAVITY_DENIED_ACTIONS]` 行が出た場合は、agentが承認の要るtool(シェルコマンド等)を使おうとして非対話実行のため自動拒否されたことを意味する。回答があっても「拒否された工程がある」と併記し、回答が空で失敗した場合は指示に「toolを使わずコンテキストだけで答える」を加えて再実行する。成功時はAntigravityの指摘と自身の検証結果を分けて提示する。
 6. 作成した一時ファイルだけを、絶対パスと対象範囲を確認して削除する。
 
-wrapperはAntigravity CLIのboolean `--sandbox` を常に有効化する。sandboxへmode値を渡そうとしない。wrapperはAgent Modeを固定する(既定はDefault=読み取り専用、`antigravity-implement` は accept-edits)。オプションは `-AgentMode` / `--agent-mode`(`default` / `accept-edits` のみ)。ワークスペース外のファイルアクセスはagyの権限判定で拒否されるが、OSの一時ディレクトリ(`%TEMP%` 等)はagy側の扱いにより対象外。
+wrapperはAntigravity CLIのboolean `--sandbox` を常に有効化する。sandboxへmode値を渡そうとしない。wrapperはAgent Modeを固定する(既定はDefault。編集とシェルコマンドには承認が必要で、非対話実行では自動拒否されるため、実質的に読み取り専用として動く。`antigravity-implement` は accept-edits)。オプションは `-AgentMode` / `--agent-mode`(`default` / `accept-edits` のみ)。ワークスペース外のファイルアクセスはagyの権限判定で拒否されるが、OSの一時ディレクトリ(`%TEMP%` 等)はagy側の扱いにより対象外。
 
 wrapperが表示する順序、MIME、byte数、`probe-verified` / `experimental`を報告する。`experimental`を対応保証済みと表現しない。未認識形式を別形式へ暗黙変換しない。
 

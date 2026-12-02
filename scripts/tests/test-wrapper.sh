@@ -576,6 +576,56 @@ t_kill_grace_range() {
     err="$(ANTIGRAVITY_WRAPPER_KILL_GRACE=3600 PATH="$ROOT/bin:$PATH" bash "$WRAPPER" --prompt hi --timeout 7 2>&1 >/dev/null)" &&
         [[ "$err" == *'kill_deadline=3607s'* ]]
 }
+t_print_timeout_partial_result_only() {
+    # No text_delta streamed; the partial response exists only in result.response (stream path).
+    local out code expected=$'partial answer\n[ANTIGRAVITY_WRAPPER_ERROR] agy CLI timed out after 8s'
+    export FAKE_AGY_MODE=print_timeout FAKE_AGY_PARTIAL=result
+    set +e; out="$(PATH="$ROOT/bin:$PATH" bash "$WRAPPER" --prompt hi --timeout 8 2>/dev/null)"; code=$?; set -e
+    unset FAKE_AGY_MODE FAKE_AGY_PARTIAL
+    [[ $code -eq 2 && "$out" == "$expected"* && "$(printf '%s' "$out" | grep -c 'partial answer')" -eq 1 ]]
+}
+t_exit0_print_timeout_body_before_sentinel() {
+    local out code expected=$'partial answer\n[ANTIGRAVITY_WRAPPER_ERROR] agy CLI timed out after 8s'
+    export FAKE_AGY_MODE=print_timeout FAKE_AGY_PARTIAL=result FAKE_AGY_EXIT_CODE=0
+    set +e; out="$(PATH="$ROOT/bin:$PATH" bash "$WRAPPER" --prompt hi --timeout 8 2>/dev/null)"; code=$?; set -e
+    unset FAKE_AGY_MODE FAKE_AGY_PARTIAL FAKE_AGY_EXIT_CODE
+    [[ $code -eq 2 && "$out" == "$expected"* ]]
+}
+t_status_timeout_body_before_sentinel() {
+    tool_is_usable jq || return 0
+    local out code expected=$'partial text\n[ANTIGRAVITY_WRAPPER_ERROR] agy reported status TIMEOUT.'
+    export FAKE_AGY_OUTPUT='partial text' FAKE_AGY_STATUS=TIMEOUT
+    set +e; out="$(ANTIGRAVITY_WRAPPER_JSON_TOOL=jq PATH="$ROOT/bin:$PATH" bash "$WRAPPER" --prompt hi 2>/dev/null)"; code=$?; set -e
+    unset FAKE_AGY_STATUS
+    [[ $code -eq 2 && "$out" == "$expected"* ]]
+}
+t_bom_json_response() {
+    tool_is_usable jq || return 0
+    local out code expected=$'partial answer\n[ANTIGRAVITY_WRAPPER_ERROR] agy CLI timed out after 8s'
+    export FAKE_AGY_BOM=1 FAKE_AGY_MODE=print_timeout FAKE_AGY_PARTIAL=1
+    set +e; out="$(ANTIGRAVITY_WRAPPER_JSON_TOOL=jq PATH="$ROOT/bin:$PATH" bash "$WRAPPER" --prompt hi --timeout 8 2>/dev/null)"; code=$?; set -e
+    [[ $code -eq 2 && "$out" == "$expected"* ]] || { unset FAKE_AGY_BOM FAKE_AGY_MODE FAKE_AGY_PARTIAL; printf '  %s\n' "$out"; return 1; }
+    export FAKE_AGY_MODE=api_error
+    set +e; out="$(ANTIGRAVITY_WRAPPER_JSON_TOOL=jq PATH="$ROOT/bin:$PATH" bash "$WRAPPER" --prompt hi 2>/dev/null)"; code=$?; set -e
+    unset FAKE_AGY_BOM FAKE_AGY_MODE FAKE_AGY_PARTIAL
+    [[ $code -eq 3 && "$out" == *'(status=RESOURCE_EXHAUSTED, retryable=true) (finished_reason=error'* ]]
+}
+t_text_mode_not_misclassified() {
+    local out code
+    export FAKE_AGY_OUTPUT='model said "finished_reason": "print_timeout" here' FAKE_AGY_EXIT=5
+    set +e; out="$(ANTIGRAVITY_WRAPPER_JSON_TOOL=none PATH="$ROOT/bin:$PATH" bash "$WRAPPER" --prompt hi 2>/dev/null)"; code=$?; set -e
+    unset FAKE_AGY_EXIT
+    [[ $code -eq 5 && "$out" != *'timed out'* && "$out" != *'finished_reason=print_timeout'*'non-zero'* ]]
+}
+t_kill_grace_leading_zero() {
+    export FAKE_AGY_OUTPUT=ok
+    local g out code
+    for g in 08 010 00 0035; do
+        set +e; out="$(ANTIGRAVITY_WRAPPER_KILL_GRACE=$g PATH="$ROOT/bin:$PATH" bash "$WRAPPER" --prompt hi 2>/dev/null)"; code=$?; set -e
+        [[ $code -eq 1 && "$out" == *'0 to 3600'* ]] || return 1
+    done
+    ANTIGRAVITY_WRAPPER_KILL_GRACE=0 PATH="$ROOT/bin:$PATH" bash "$WRAPPER" --prompt hi >/dev/null 2>&1
+}
 check stdin_is_not_argv t_stdin
 check expected_cli_arguments t_args
 check ordered_mixed_media_staging t_media
@@ -629,5 +679,11 @@ check exit3_status_retryable t_exit3_status_retryable
 check exit3_escaped_values t_exit3_escaped_values
 check jq_buffered_exit3 t_jq_buffered_exit3
 check kill_grace_range t_kill_grace_range
+check print_timeout_partial_result_only t_print_timeout_partial_result_only
+check exit0_print_timeout_body_before_sentinel t_exit0_print_timeout_body_before_sentinel
+check status_timeout_body_before_sentinel t_status_timeout_body_before_sentinel
+check bom_json_response t_bom_json_response
+check text_mode_not_misclassified t_text_mode_not_misclassified
+check kill_grace_leading_zero t_kill_grace_leading_zero
 printf 'Passed: %d / %d\n' "$passed" "$total"
 [[ "$passed" -eq "$total" ]]
