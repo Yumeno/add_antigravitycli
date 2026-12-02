@@ -323,6 +323,17 @@ main();
 # FAKE_AGY_EXIT_DELAY=N (any mode) sleeps N seconds after the output, before exiting (shutdown grace).
 # FAKE_AGY_SHORT_ERROR_FILE, when set, names a file whose content replaces short_error (already
 # JSON-escaped, used verbatim; a file because env vars can lose backslashes on Windows shells).
+leave_child_if_requested() {
+    if [[ "${FAKE_AGY_LEAVE_CHILD:-}" == "1" ]]; then
+        if [[ "${FAKE_AGY_CHILD_WRITE:-}" == "1" ]]; then
+            # FAKE_AGY_CHILD_WRITE=1: the leftover child keeps writing a (non-JSON) line to stdout.
+            ( for _ in $(seq 1 60); do printf 'late\n' || exit 0; sleep 0.5; done ) &
+        else
+            sleep 30 &
+        fi
+        [[ -z "${FAKE_AGY_CHILD_PIDFILE:-}" ]] || printf '%s\n' "$!" >"$FAKE_AGY_CHILD_PIDFILE"
+    fi
+}
 emit_exit_three() {
     local reason="$1" short="$2" fin="$3" status="$4" retryable="$5" partial=""
     [[ -z "${FAKE_AGY_SHORT_ERROR_FILE:-}" ]] || short="$(cat "$FAKE_AGY_SHORT_ERROR_FILE")"
@@ -342,6 +353,7 @@ emit_exit_three() {
         [[ "${FAKE_AGY_BOM:-}" != 1 ]] || printf '\xEF\xBB\xBF'
         printf '%s\n' "$result"
     fi
+    leave_child_if_requested
     [[ -z "${FAKE_AGY_EXIT_DELAY:-}" ]] || sleep "$FAKE_AGY_EXIT_DELAY"
     exit "${FAKE_AGY_EXIT_CODE:-3}"
 }
@@ -371,6 +383,19 @@ elif [[ "$use_json" -eq 1 ]]; then
     write_envelope "${FAKE_AGY_OUTPUT:-}"
 else
     [[ -z "${FAKE_AGY_OUTPUT+x}" ]] || printf '%s\n' "$FAKE_AGY_OUTPUT"
+fi
+# Descendant-holds-the-pipe modes (issue #31), applied after the normal output:
+#   FAKE_AGY_LEAVE_CHILD=1       leave a background `sleep 30` that inherits stdout/stderr, then exit
+#                                normally; its PID is written to FAKE_AGY_CHILD_PIDFILE (the test kills it).
+#   FAKE_AGY_LINGER=N            keep running N seconds (exec sleep, so the parent timeout can stop it).
+#   FAKE_AGY_LATE_WRITE=N        sleep N seconds, then write one more line to stdout and exit with
+#                                FAKE_AGY_LATE_EXIT (default 1).
+leave_child_if_requested
+[[ -z "${FAKE_AGY_LINGER:-}" ]] || exec sleep "$FAKE_AGY_LINGER"
+if [[ -n "${FAKE_AGY_LATE_WRITE:-}" ]]; then
+    sleep "$FAKE_AGY_LATE_WRITE"
+    printf '%s\n' '{"event":"step_update","step_update":{"state":"DONE","step_type":"user_input"}}' || true
+    exit "${FAKE_AGY_LATE_EXIT:-1}"
 fi
 [[ -z "${FAKE_AGY_EXIT_DELAY:-}" ]] || sleep "$FAKE_AGY_EXIT_DELAY"
 exit "${FAKE_AGY_EXIT:-0}"

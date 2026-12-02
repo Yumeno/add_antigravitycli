@@ -175,14 +175,16 @@ ERR_FILE=''
 RESPONSE_FILE=''
 RESULT_FILE=''
 cleanup() {
-    [[ -z "$INPUT_FILE" ]] || rm -f "$INPUT_FILE"
-    [[ -z "$OUT_FILE" ]] || rm -f "$OUT_FILE"
-    [[ -z "$ERR_FILE" ]] || rm -f "$ERR_FILE"
-    [[ -z "$RESPONSE_FILE" ]] || rm -f "$RESPONSE_FILE"
-    [[ -z "$RESULT_FILE" ]] || rm -f "$RESULT_FILE" "${RESULT_FILE}.raw" "${RESULT_FILE}.streamed" "${RESULT_FILE}.malformed" "${RESULT_FILE}.error"
-    [[ -z "$SETTINGS_FILE" ]] || rm -f "$SETTINGS_FILE"
-    [[ -z "$MEDIA_DIR" ]] || rm -rf -- "$MEDIA_DIR"
-    [[ -z "$OWNED_WORKDIR" ]] || rm -rf -- "$OWNED_WORKDIR"
+    # Each removal is best-effort: a failure (e.g. a leftover descendant of agy still holding a file open on
+    # Windows) must not stop the remaining ones.
+    [[ -z "$INPUT_FILE" ]] || rm -f "$INPUT_FILE" || true
+    [[ -z "$OUT_FILE" ]] || rm -f "$OUT_FILE" || true
+    [[ -z "$ERR_FILE" ]] || rm -f "$ERR_FILE" || true
+    [[ -z "$RESPONSE_FILE" ]] || rm -f "$RESPONSE_FILE" || true
+    [[ -z "$RESULT_FILE" ]] || rm -f "$RESULT_FILE" "${RESULT_FILE}.raw" "${RESULT_FILE}.streamed" "${RESULT_FILE}.malformed" "${RESULT_FILE}.error" "${RESULT_FILE}.drained" || true
+    [[ -z "$SETTINGS_FILE" ]] || rm -f "$SETTINGS_FILE" || true
+    [[ -z "$MEDIA_DIR" ]] || rm -rf -- "$MEDIA_DIR" || true
+    [[ -z "$OWNED_WORKDIR" ]] || rm -rf -- "$OWNED_WORKDIR" || true
 }
 trap cleanup EXIT HUP INT TERM
 if [[ "${#ATTACHMENTS[@]}" -gt 0 ]]; then
@@ -292,15 +294,17 @@ else
 fi
 [[ "$DANGEROUS" -eq 0 ]] || ARGS+=(--dangerously-skip-permissions)
 [[ -z "$MODEL" ]] || printf 'MODEL: %s\n' "$MODEL" >&2
-printf 'ANTIGRAVITY: workdir=%s timeout=%ss sandbox=%s dangerous=%s agent_mode=%s kill_deadline=%ss\n' \
-    "$WORKDIR" "$TIMEOUT" "$SANDBOX" "$DANGEROUS" "$AGENT_MODE" "$PARENT_TIMEOUT" >&2
+printf 'ANTIGRAVITY: workdir=%s timeout=%ss sandbox=%s dangerous=%s agent_mode=%s kill_deadline=%ss drain_grace=%ss\n' \
+    "$WORKDIR" "$TIMEOUT" "$SANDBOX" "$DANGEROUS" "$AGENT_MODE" "$PARENT_TIMEOUT" "$KILL_GRACE" >&2
 
 # Probe once whether the available `timeout`/`gtimeout` binary supports `-k`/`--kill-after`: GNU
 # coreutils does, some minimal builds (e.g. busybox) do not. When supported, a lingering child that
 # ignores the initial TERM gets a follow-up KILL after 5s so the wrapper does not hang. Note: this
 # only reaches processes timeout(1) itself manages; if agy spawns children that keep its stdout FD
-# open after agy exits, the stream parser still only sees EOF once every writer closes it, and this
-# wrapper does not use process groups to force that closed (documented limitation, not implemented).
+# open after agy exits, the pipe stays open; the stream parser therefore bounds its own wait
+# (PARENT_TIMEOUT+5s without a result, KILL_GRACE after a result) instead of waiting for EOF. The
+# leftover descendants themselves are not stopped (no process groups). Without timeout/gtimeout
+# nothing stops agy itself except its own --print-timeout, parser deadlines notwithstanding.
 TIMEOUT_CMD=()
 TIMEOUT_BIN=""
 if command -v timeout >/dev/null 2>&1; then
@@ -329,23 +333,94 @@ fi
 # is saved to RESULT_FILE.raw. Exit 3 = the stream was completely empty. Exit 4 = at least one
 # fatal `error` event was seen and the stream ended without a result event (details on stderr and
 # in RESULT_FILE.error).
+# The parser does not wait for EOF unconditionally (a descendant of agy may keep the pipe open after
+# agy itself is gone). argv[2] = PARENT_TIMEOUT, argv[3] = DRAIN_GRACE (seconds). Without a result
+# event it gives up PARENT_TIMEOUT+5s after it started: exit 5 (the wrapper reports this as a
+# timeout, exit 2). Once a result event arrived it waits for EOF at most DRAIN_GRACE seconds after
+# that (and never past the PARENT_TIMEOUT+5s mark), then stops reading, writes RESULT_FILE.drained
+# and exits normally (0). Reading happens in a thread feeding a queue, because a blocking
+# readline() on a pipe cannot be interrupted on native Windows Python (no SIGALRM, no select on
+# pipes); the main thread waits on the queue with a timeout and leaves via os._exit().
 STREAM_PARSER_PY='
-import hashlib, json, sys
+import hashlib, json, os, queue, sys, threading, time
 
 def to_str(v):
     if v is None:
         return ""
     return v if isinstance(v, str) else str(v)
 
+def finish(code):
+    for s in (sys.stdout, sys.stderr):
+        try:
+            s.flush()
+        except Exception:
+            pass
+    os._exit(code)
+
+def excepthook(t, v, tb):
+    import traceback
+    traceback.print_exception(t, v, tb)
+    finish(1)
+
+sys.excepthook = excepthook
+
 try:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", newline="")
-    if hasattr(sys.stdin, "reconfigure"):
-        sys.stdin.reconfigure(encoding="utf-8", newline="")
 except Exception:
     pass
 
 result_file = sys.argv[1]
+parent_timeout = float(sys.argv[2])
+drain_grace = float(sys.argv[3])
+start_time = time.monotonic()
+hard_deadline = start_time + parent_timeout + 5
+result_deadline = None
+cut_kind = ""
+lines_q = queue.Queue(maxsize=1024)
+
+def reader():
+    try:
+        while True:
+            b = sys.stdin.buffer.readline()
+            if not b:
+                break
+            lines_q.put(b)
+    except Exception:
+        pass
+    lines_q.put(None)
+
+threading.Thread(target=reader, daemon=True).start()
+
+def iter_lines():
+    global cut_kind
+    while True:
+        limit = hard_deadline
+        if result_deadline is not None and result_deadline < limit:
+            limit = result_deadline
+        wait = limit - time.monotonic()
+        if wait <= 0:
+            # Deadline reached: only what is already queued right now is still processed (it may hold the
+            # result), so a descendant that keeps writing cannot extend the wait.
+            for _ in range(lines_q.qsize()):
+                try:
+                    item = lines_q.get_nowait()
+                except queue.Empty:
+                    break
+                if item is None:
+                    return
+                yield item.decode("utf-8", "replace")
+            cut_kind = "drain" if any_result_event else "timeout"
+            return
+        try:
+            # Slices of at most 1000s: a huge timeout must not overflow the platform limit of get().
+            item = lines_q.get(timeout=min(wait, 1000.0))
+        except queue.Empty:
+            continue
+        if item is None:
+            return
+        yield item.decode("utf-8", "replace")
+
 any_event = False
 any_line = False
 any_delta = False
@@ -363,7 +438,7 @@ fatal_error_message = ""
 saw_fatal_error = False
 first_line = True
 
-for line in sys.stdin:
+for line in iter_lines():
     line = line.rstrip("\n").rstrip("\r")
     if first_line:
         first_line = False
@@ -439,27 +514,41 @@ for line in sys.stdin:
             sys.stderr.flush()
     elif event == "result":
         any_result_event = True
+        if result_deadline is None:
+            result_deadline = time.monotonic() + drain_grace
         with open(result_file, "w", encoding="utf-8", newline="") as rf:
             rf.write(json.dumps(obj.get("result") or {}, ensure_ascii=False))
             rf.write("\n")
 
+def write_side_files():
+    if malformed_count > 0:
+        with open(result_file + ".malformed", "w", encoding="utf-8", newline="") as rf:
+            rf.write("%d\n%s\n" % (malformed_count, first_malformed))
+    if any_delta:
+        with open(result_file + ".streamed", "w", encoding="utf-8", newline="") as rf:
+            rf.write("%d\n%s\n%d\n" % (delta_len, delta_hasher.hexdigest(), 1 if delta_ends_with_newline else 0))
+
+if cut_kind == "timeout" and not saw_fatal_error:
+    if any_line and not any_event:
+        with open(result_file + ".raw", "w", encoding="utf-8", newline="") as rf:
+            rf.write("\n".join(raw_snippet_parts))
+    write_side_files()
+    finish(5)
 if not any_line:
-    sys.exit(3)
+    finish(3)
 if not any_event:
     with open(result_file + ".raw", "w", encoding="utf-8", newline="") as rf:
         rf.write("\n".join(raw_snippet_parts))
-    sys.exit(2)
-if malformed_count > 0:
-    with open(result_file + ".malformed", "w", encoding="utf-8", newline="") as rf:
-        rf.write("%d\n%s\n" % (malformed_count, first_malformed))
-if any_delta:
-    with open(result_file + ".streamed", "w", encoding="utf-8", newline="") as rf:
-        rf.write("%d\n%s\n%d\n" % (delta_len, delta_hasher.hexdigest(), 1 if delta_ends_with_newline else 0))
+    finish(2)
+write_side_files()
 if saw_fatal_error and not any_result_event:
     with open(result_file + ".error", "w", encoding="utf-8", newline="") as rf:
         rf.write("%s\n%s\n" % (fatal_error_type, fatal_error_message))
-    sys.exit(4)
-sys.exit(0)
+    finish(4)
+if cut_kind == "drain":
+    with open(result_file + ".drained", "w", encoding="utf-8", newline="") as rf:
+        rf.write("1\n")
+finish(0)
 '
 
 STREAM_PARSER_NODE='
@@ -467,8 +556,37 @@ const readline = require("readline");
 const crypto = require("crypto");
 const fs = require("fs");
 
+// Same two deadlines as the python parser: argv[2] = PARENT_TIMEOUT, argv[3] = DRAIN_GRACE (seconds).
+// No result event within PARENT_TIMEOUT+5s: exit 5. After a result event: stop reading once
+// DRAIN_GRACE has passed without EOF, write RESULT_FILE.drained, exit 0.
 const resultFile = process.argv[1];
+const parentTimeout = parseFloat(process.argv[2]);
+const drainGrace = parseFloat(process.argv[3]);
 const rl = readline.createInterface({ input: process.stdin, terminal: false, crlfDelay: Infinity });
+let finished = false;
+let cutKind = "";
+let drainTimer = null;
+// setTimeout fires (almost) immediately for delays above 2^31-1 ms (~24.8 days), which a large --timeout
+// reaches; longer waits are split and re-armed against an absolute deadline.
+const MAX_TIMER_MS = 2147483647;
+function startTimer(ms, fn) {
+    const at = Date.now() + ms;
+    const t = { id: null, clear() { clearTimeout(this.id); } };
+    const arm = () => {
+        const left = at - Date.now();
+        if (left <= 0) { fn(); return; }
+        t.id = setTimeout(arm, Math.min(left, MAX_TIMER_MS));
+    };
+    t.id = setTimeout(arm, Math.min(Math.max(ms, 0), MAX_TIMER_MS));
+    return t;
+}
+const hardTimer = startTimer((parentTimeout + 5) * 1000, () => cut(anyResultEvent ? "drain" : "timeout"));
+function cut(kind) {
+    if (finished) return;
+    cutKind = kind;
+    rl.close();
+    process.stdin.destroy();
+}
 let anyEvent = false;
 let anyLine = false;
 let anyDelta = false;
@@ -492,6 +610,7 @@ function toStr(v) {
 }
 
 rl.on("line", (line) => {
+    if (finished) return;
     if (firstLine) {
         firstLine = false;
         if (line.charCodeAt(0) === 0xFEFF) line = line.slice(1);
@@ -556,26 +675,41 @@ rl.on("line", (line) => {
     } else if (event === "result") {
         anyResultEvent = true;
         fs.writeFileSync(resultFile, JSON.stringify(obj.result || {}) + "\n", "utf-8");
+        if (!drainTimer) drainTimer = startTimer(drainGrace * 1000, () => cut("drain"));
     }
 });
 
-rl.on("close", () => {
-    // Set exitCode instead of calling process.exit() so buffered stdout drains before exit.
-    if (!anyLine) { process.exitCode = 3; return; }
-    if (!anyEvent) {
-        fs.writeFileSync(resultFile + ".raw", rawSnippetParts.join("\n"), "utf-8");
-        process.exitCode = 2; return;
-    }
+function writeSideFiles() {
     if (malformedCount > 0) {
         fs.writeFileSync(resultFile + ".malformed", `${malformedCount}\n${firstMalformed}\n`, "utf-8");
     }
     if (anyDelta) {
         fs.writeFileSync(resultFile + ".streamed", `${deltaLen}\n${deltaHasher.digest("hex")}\n${deltaEndsWithNewline ? 1 : 0}\n`, "utf-8");
     }
+}
+
+rl.on("close", () => {
+    if (finished) return;
+    finished = true;
+    hardTimer.clear();
+    if (drainTimer) drainTimer.clear();
+    // Set exitCode instead of calling process.exit() so buffered stdout drains before exit.
+    if (cutKind === "timeout" && !sawFatalError) {
+        if (anyLine && !anyEvent) fs.writeFileSync(resultFile + ".raw", rawSnippetParts.join("\n"), "utf-8");
+        writeSideFiles();
+        process.exitCode = 5; return;
+    }
+    if (!anyLine) { process.exitCode = 3; return; }
+    if (!anyEvent) {
+        fs.writeFileSync(resultFile + ".raw", rawSnippetParts.join("\n"), "utf-8");
+        process.exitCode = 2; return;
+    }
+    writeSideFiles();
     if (sawFatalError && !anyResultEvent) {
         fs.writeFileSync(resultFile + ".error", `${fatalErrorType}\n${fatalErrorMessage}\n`, "utf-8");
         process.exitCode = 4; return;
     }
+    if (cutKind === "drain") fs.writeFileSync(resultFile + ".drained", "1\n", "utf-8");
     process.exitCode = 0;
 });
 '
@@ -591,6 +725,12 @@ if [[ -n "$STREAM_TOOL" ]]; then
     # ANTIGRAVITY_WRAPPER_RESULT_DIR overrides only where the result file is created (default:
     # TMPDIR); primarily useful for tests that need to force a parser write failure without
     # disturbing the other temp files this script creates under TMPDIR.
+    # The parser does not wait for EOF unconditionally: a descendant of agy that inherited stdout
+    # would otherwise keep it waiting forever. It stops after PARENT_TIMEOUT+5s without a result
+    # (exit 5) or after KILL_GRACE seconds past the result event (RESULT_FILE.drained, exit 0).
+    # Only the parser is bounded: the left side of the pipe (agy) is stopped solely by
+    # `timeout`/`gtimeout`; without them (see the warning above) it relies on agy's own
+    # --print-timeout. Leftover descendants themselves are not killed.
     RESULT_DIR="${ANTIGRAVITY_WRAPPER_RESULT_DIR:-${TMPDIR:-/tmp}}"
     RESULT_FILE="$(mktemp "${RESULT_DIR}/antigravity_result.XXXXXX")" || die 1 'Unable to create temporary result file.'
     rm -f "$RESULT_FILE"
@@ -599,10 +739,10 @@ if [[ -n "$STREAM_TOOL" ]]; then
     # PIPESTATUS[0] is agy's exit code and PIPESTATUS[1] the parser's.
     if [[ "$STREAM_TOOL" == "node" ]]; then
         (cd "$WORKDIR" && "${TIMEOUT_CMD[@]}" agy "${ARGS[@]}" <"$INPUT_FILE" 2>"$ERR_FILE") \
-            | node -e "$STREAM_PARSER_NODE" -- "$RESULT_FILE"
+            | node -e "$STREAM_PARSER_NODE" -- "$RESULT_FILE" "$PARENT_TIMEOUT" "$KILL_GRACE"
     else
         (cd "$WORKDIR" && "${TIMEOUT_CMD[@]}" agy "${ARGS[@]}" <"$INPUT_FILE" 2>"$ERR_FILE") \
-            | "$STREAM_TOOL" -c "$STREAM_PARSER_PY" "$RESULT_FILE"
+            | "$STREAM_TOOL" -c "$STREAM_PARSER_PY" "$RESULT_FILE" "$PARENT_TIMEOUT" "$KILL_GRACE"
     fi
     pipe_status=("${PIPESTATUS[@]}")
     set -e
@@ -692,6 +832,25 @@ agy_error_field() {
     if [[ "$1" == line ]]; then printf '%s' "$line" | sed -E 's/^[[:space:]]+//'; return 0; fi
     printf '%s' "$line" | sed -E 's/^[[:space:]]*AGY_ERROR:[[:space:]]*//' | json_get_str "$1" | tr '\r\n' '  '
 }
+# The parser stopped reading before EOF after a result event (see STREAM_PARSER_*): agy's own exit
+# status no longer says anything reliable (a broken pipe on the next write, or the parent timeout
+# stopping a slow shutdown: 124/137), so the result event alone decides, unless agy printed an
+# AGY_ERROR line (a genuine agy-side failure keeps its exit status). A print_timeout result still
+# ends as exit 2, a SUCCESS result as success, an ERROR result as before (all handled further below).
+DRAINED=0
+if [[ -n "$STREAM_TOOL" && "$PARSER_EXIT" -eq 0 && -e "${RESULT_FILE}.drained" && -s "$RESULT_FILE" ]]; then
+    DRAINED=1
+    printf 'ANTIGRAVITY: stream drain cut after result (agy exit %s)\n' "$AGY_EXIT" >&2
+    # An `AGY_ERROR:` stderr line means agy itself reported a real failure (agy's exit-3 class). Whatever
+    # status the cut produced (124/137 from the parent timeout, 141 broken pipe, any other), classify by the
+    # AGY_ERROR reason through the normal non-zero path below: print_timeout -> exit 2, otherwise exit 3
+    # with the AGY_ERROR details. Without such a line the result alone decides (exit status ignored).
+    if [[ -n "$(agy_error_field line)" ]]; then
+        AGY_EXIT=3
+    else
+        AGY_EXIT=0
+    fi
+fi
 if [[ "$AGY_EXIT" -eq 124 || "$AGY_EXIT" -eq 137 ]]; then
     # A parser failure is the root cause even if agy itself was killed by SIGPIPE (141) once its
     # stdout reader (the parser) went away; but a genuine agy-side timeout (124/137) takes priority
@@ -701,12 +860,13 @@ if [[ "$AGY_EXIT" -eq 124 || "$AGY_EXIT" -eq 137 ]]; then
 fi
 # PARSER_EXIT semantics (stream mode only): 0 = ok, 2 = no recognizable JSON event at all
 # (raw/garbage stream), 3 = completely empty stream, 4 = a fatal `error` event with no following
-# result event. Any other non-zero value is an unexpected parser crash. When agy itself was killed
+# result event, 5 = no result event within PARENT_TIMEOUT+5s while the pipe stayed open (reported as
+# the wrapper's timeout, exit 2). Any other non-zero value is an unexpected parser crash. When agy itself was killed
 # by SIGPIPE (141) because the parser went away first, PARSER_EXIT (not AGY_EXIT) is the root cause
 # and decides how this is reported; 0/2/3/4 keep their normal handling further below, anything else
 # is an unexpected parser crash reported here instead of agy's uninformative SIGPIPE status.
 PARSER_EXIT_RECOGNIZED=0
-if [[ -n "$STREAM_TOOL" && ( "$PARSER_EXIT" -eq 0 || "$PARSER_EXIT" -eq 2 || "$PARSER_EXIT" -eq 3 || "$PARSER_EXIT" -eq 4 ) ]]; then
+if [[ -n "$STREAM_TOOL" && ( "$PARSER_EXIT" -eq 0 || "$PARSER_EXIT" -eq 2 || "$PARSER_EXIT" -eq 3 || "$PARSER_EXIT" -eq 4 || "$PARSER_EXIT" -eq 5 ) ]]; then
     PARSER_EXIT_RECOGNIZED=1
 fi
 if [[ -n "$STREAM_TOOL" && "$AGY_EXIT" -eq 141 && "$PARSER_EXIT_RECOGNIZED" -eq 0 ]]; then
@@ -781,6 +941,12 @@ if [[ -n "$STREAM_TOOL" ]]; then
         stderr_tail
         printf 'Error: stream parser failed (exit %s).\n' "$PARSER_EXIT" >&2
         exit 1
+    fi
+    if [[ "$PARSER_EXIT" -eq 5 ]]; then
+        rm -f "$RESULT_FILE" "$RESULT_FILE.raw" "$RESULT_FILE.malformed"
+        stdout_sentinel_newline_if_needed
+        printf 'ANTIGRAVITY: stream drain timed out without a result event (stream still open after %ss)\n' "$(( PARENT_TIMEOUT + 5 ))" >&2
+        die 2 "agy CLI timed out after ${PRINT_TIMEOUT}s."
     fi
     if [[ "$PARSER_EXIT" -eq 2 ]]; then
         RAW="$(cat "$RESULT_FILE.raw" 2>/dev/null | head -c 500)"

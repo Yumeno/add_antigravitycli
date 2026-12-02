@@ -133,7 +133,52 @@ function Write-ExitThree([string]$Reason, [string]$ShortError, [string]$Finished
         duration_seconds = 0; num_turns = 1; usage = @{}; finished_reason = $FinishedReason
     }
     Write-Line @{ event = "result"; result = $result }
-    exit 3
+    Start-LeftoverChild
+    if ($env:FAKE_LINGER) { Start-Sleep -Seconds ([double]$env:FAKE_LINGER) }
+    # FAKE_EXIT_CODE overrides the exit status (e.g. 0: agy printed AGY_ERROR but exited 0).
+    $exitCode = 3
+    if ($env:FAKE_EXIT_CODE) { $exitCode = [int]$env:FAKE_EXIT_CODE }
+    exit $exitCode
+}
+
+# FAKE_LEAVE_CHILD=stdout|stderr|both (issue #31): after the normal output, leave a grandchild that outlives
+# agy and keeps those pipes open. Process.Start with UseShellExecute=$false hands the parent's own std
+# handles to the child for every stream that is NOT redirected (as soon as one stream is redirected).
+# But CreateProcess(bInheritHandles=TRUE) hands over EVERY inheritable handle, so a stream that must not
+# be held is (1) redirected to a fresh pipe for the child and (2) made non-inheritable in this process
+# (SetHandleInformation) before the child starts. stdin is always redirected.
+# The child's PID goes to FAKE_CHILD_PIDFILE (the test stops it).
+function Start-LeftoverChild {
+    $mode = $env:FAKE_LEAVE_CHILD
+    if (-not $mode) { return }
+    Add-Type -Namespace FakeAgy -Name Native -MemberDefinition '[System.Runtime.InteropServices.DllImport("kernel32.dll")] public static extern System.IntPtr GetStdHandle(int n); [System.Runtime.InteropServices.DllImport("kernel32.dll")] public static extern bool SetHandleInformation(System.IntPtr h, uint mask, uint flags);'
+    $psi = New-Object Diagnostics.ProcessStartInfo
+    $psi.FileName = "powershell.exe"
+    # FAKE_CHILD_WRITE=1: the child keeps writing a line to every stream it holds (every 50ms, 30s).
+    $psi.Arguments = "-NoProfile -Command Start-Sleep -Seconds 30"
+    # FAKE_CHILD_FLOOD=1: the child writes 64KB blocks without any newline to stderr as fast as it can (30s).
+    if ($env:FAKE_CHILD_FLOOD -eq "1") {
+        $psi.Arguments = '-NoProfile -Command "$b=''x''*65536; $s=[Console]::OpenStandardError(); $by=[Text.Encoding]::ASCII.GetBytes($b); $e=(Get-Date).AddSeconds(30); while($true){ try { for($i=0;$i -lt 50;$i++){ $s.Write($by,0,$by.Length) } } catch { break }; if((Get-Date) -gt $e){ break } }"'
+    }
+    if ($env:FAKE_CHILD_WRITE -eq "1") {
+        $psi.Arguments = '-NoProfile -Command "1..600 | ForEach-Object { try { [Console]::Out.WriteLine(''late''); [Console]::Out.Flush() } catch {}; try { [Console]::Error.WriteLine(''late''); [Console]::Error.Flush() } catch {}; Start-Sleep -Milliseconds 50 }"'
+    }
+    $psi.WorkingDirectory = $env:TEMP
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardInput = $true
+    if ($mode -eq "stdout") { $psi.RedirectStandardError = $true }
+    if ($mode -eq "stderr") { $psi.RedirectStandardOutput = $true }
+    # Other inheritable handles in this process can refer to the same pipes (extra duplicates made by
+    # the hosts above us), so every handle that is not meant to be held is made non-inheritable.
+    $keep = @()
+    if ($mode -eq "stdout" -or $mode -eq "both") { $keep += [FakeAgy.Native]::GetStdHandle(-11).ToInt64() }
+    if ($mode -eq "stderr" -or $mode -eq "both") { $keep += [FakeAgy.Native]::GetStdHandle(-12).ToInt64() }
+    for ($h = 4L; $h -le 16384L; $h += 4L) {
+        if ($keep -notcontains $h) { [void][FakeAgy.Native]::SetHandleInformation([IntPtr]$h, 1, 0) }
+    }
+    $child = [Diagnostics.Process]::Start($psi)
+    if ($env:FAKE_CHILD_PIDFILE) { [IO.File]::WriteAllText($env:FAKE_CHILD_PIDFILE, [string]$child.Id, (New-Object Text.UTF8Encoding($false))) }
 }
 
 if ($env:FAKE_RAW) { Write-Output $env:FAKE_RAW; exit 0 }
@@ -159,5 +204,8 @@ switch ($env:FAKE_MODE) {
         if ($useJson) { Write-JsonEnvelope "fake response" }
         elseif ($useStream) { Write-StreamEnvelope "fake response" }
         else { Write-Output "fake response" }
+        Start-LeftoverChild
+        # FAKE_LINGER=N: agy itself keeps running N seconds after its output (no exit).
+        if ($env:FAKE_LINGER) { Start-Sleep -Seconds ([double]$env:FAKE_LINGER) }
     }
 }
