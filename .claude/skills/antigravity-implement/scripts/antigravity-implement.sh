@@ -318,7 +318,7 @@ trap cleanup EXIT HUP INT TERM
     printf '\n\n---\n\n'
     cat -- "$SPEC_FILE"
 } >"$INSTRUCTION"
-ARGS=(--prompt-file "$INSTRUCTION" --workdir "$ROOT" --timeout "$TIMEOUT" --sandbox)
+ARGS=(--prompt-file "$INSTRUCTION" --workdir "$ROOT" --timeout "$TIMEOUT" --sandbox --agent-mode accept-edits)
 [[ -z "$MODEL" ]] || ARGS+=(--model "$MODEL")
 for media in "${ATTACHMENTS[@]}"; do ARGS+=(--attachment "$media"); done
 run_code=0

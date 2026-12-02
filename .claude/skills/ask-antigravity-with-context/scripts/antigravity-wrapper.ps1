@@ -6,6 +6,7 @@
     [string]$AttachmentList = "",
     [string]$Model = "",
     [string]$WorkDir = "",
+    [string]$AgentMode = "default",
     [int]$Timeout = 180,
     [string]$SetModel = "",
     [switch]$ShowModel
@@ -14,17 +15,34 @@
 [Console]::OutputEncoding = New-Object Text.UTF8Encoding($false)
 $OutputEncoding = [Console]::OutputEncoding
 $ErrorSentinel = "[ANTIGRAVITY_WRAPPER_ERROR]"
+# The parent-side kill deadline is -Timeout (passed to agy as --print-timeout) plus this grace.
+# agy may spend up to 30s after the cutoff/result on shutdown (agy 1.5.5), so the grace is 30s plus a
+# 5s margin; agy's own cutoff therefore always fires first and gets time to emit `result`/AGY_ERROR.
+# ANTIGRAVITY_WRAPPER_KILL_GRACE overrides it (integer seconds, 0-3600); it exists so tests can shorten it.
+$KillGraceSeconds = 35
+if ($env:ANTIGRAVITY_WRAPPER_KILL_GRACE) {
+    if ($env:ANTIGRAVITY_WRAPPER_KILL_GRACE -notmatch '^(0|[1-9][0-9]{0,3})$' -or [int]$env:ANTIGRAVITY_WRAPPER_KILL_GRACE -gt 3600) {
+        [Console]::Error.WriteLine("Error: ANTIGRAVITY_WRAPPER_KILL_GRACE must be an integer from 0 to 3600.")
+        Write-Output "[ANTIGRAVITY_WRAPPER_ERROR] ANTIGRAVITY_WRAPPER_KILL_GRACE must be an integer from 0 to 3600."
+        exit 1
+    }
+    $KillGraceSeconds = [int]$env:ANTIGRAVITY_WRAPPER_KILL_GRACE
+}
 $ConfigRoot = if ($env:USERPROFILE) { Join-Path $env:USERPROFILE ".agents\add_antigravitycli" } else { Join-Path $HOME ".agents/add_antigravitycli" }
 $ConfigFile = if ($env:ANTIGRAVITY_WRAPPER_CONFIG) { $env:ANTIGRAVITY_WRAPPER_CONFIG } else { Join-Path $ConfigRoot "antigravity-wrapper.conf" }
 $ModelRegex = '^[A-Za-z0-9._:/-]+$'
 $OwnedWorkDir = ""
 $OwnedMediaDir = ""
+$OwnedSettingsFile = ""
 # Set by the streaming loop once any text_delta has been written to stdout; used so that any
 # sentinel line printed afterwards (by Fail or the success path) starts on its own line.
 $StreamedToStdout = $false
 $StreamedEndsWithNewline = $true
 
 function Fail([int]$Code, [string]$Message) {
+    if ($script:OwnedSettingsFile) {
+        Remove-Item -LiteralPath $script:OwnedSettingsFile -Force -ErrorAction SilentlyContinue
+    }
     if ($script:OwnedMediaDir) {
         Remove-Item -LiteralPath $script:OwnedMediaDir -Recurse -Force -ErrorAction SilentlyContinue
     }
@@ -180,6 +198,7 @@ if ($PromptFile) {
 }
 if ([string]::IsNullOrWhiteSpace($Prompt)) { Fail 1 "-Prompt is required." }
 if ($Timeout -le 0) { Fail 1 "-Timeout must be greater than zero." }
+if ($AgentMode -cne "default" -and $AgentMode -cne "accept-edits") { Fail 1 "-AgentMode must be 'default' or 'accept-edits' (got: '$AgentMode')." }
 $inputText = "## Request`n`n$Prompt"
 if ($ContextFile) {
     if (-not (Test-Path -LiteralPath $ContextFile -PathType Leaf)) { Fail 1 "Context file not found: $ContextFile" }
@@ -216,6 +235,18 @@ $agyArgs = @(
     "--disable-slash-commands", "--output-format", "stream-json", "--sandbox", "--new-project", "--add-dir", $resolvedWorkDir
 )
 if ($OwnedMediaDir) { $agyArgs += @("--add-dir", $OwnedMediaDir) }
+# Agent Mode is pinned explicitly. "default" is selected through a wrapper-owned settings file kept
+# outside the workdir (agy has no --mode value for it); "accept-edits" uses --mode.
+if ($AgentMode -eq "accept-edits") {
+    $agyArgs += @("--mode", "accept-edits")
+} else {
+    $OwnedSettingsFile = Join-Path $env:TEMP ("antigravity-settings-" + [guid]::NewGuid().ToString("N") + ".json")
+    try { [IO.File]::WriteAllText($OwnedSettingsFile, '{"agentMode":""}', (New-Object Text.UTF8Encoding($false))) }
+    catch { Fail 1 "Unable to write temporary settings file: $($_.Exception.Message)" }
+    $agyArgs += @("--settings", $OwnedSettingsFile)
+}
+$killDeadlineSeconds = $Timeout + $KillGraceSeconds
+[Console]::Error.WriteLine("ANTIGRAVITY: workdir=$resolvedWorkDir timeout=${Timeout}s agent_mode=$AgentMode kill_deadline=${killDeadlineSeconds}s")
 if ($Model) { $agyArgs += @("--model", $Model); [Console]::Error.WriteLine("MODEL: $Model") }
 $info = New-Object Diagnostics.ProcessStartInfo
 if ([IO.Path]::GetExtension($agy) -ieq ".cmd" -or [IO.Path]::GetExtension($agy) -ieq ".bat") {
@@ -276,7 +307,7 @@ try {
     $fatalErrorMessage = ""
     $sawFatalError = $false
     $resultObj = $null
-    $deadline = [DateTime]::UtcNow.AddSeconds($Timeout)
+    $deadline = [DateTime]::UtcNow.AddSeconds($killDeadlineSeconds)
     $timedOut = $false
     $firstLine = $true
 
@@ -399,7 +430,55 @@ try {
         Fail 2 "agy timed out after ${Timeout}s"
     }
     $stderr = $stderrTask.Result
-    if ($process.ExitCode -ne 0) { Fail $process.ExitCode "agy exited with status $($process.ExitCode). $($stderr.Trim())" }
+
+    # agy 1.5+: a --print-timeout cutoff ends with exit 3, an `AGY_ERROR: {json}` stderr line and a
+    # result event whose finished_reason is "print_timeout". Normalize it to the wrapper's timeout
+    # contract (exit 2). API/agent errors also use exit 3 and are reported with their short_error.
+    $agyErrorLine = ""; $agyShortError = ""; $agyReason = ""; $agyStatus = ""; $agyRetryable = ""
+    foreach ($errLine in ($stderr -split "`r`n|`n")) {
+        if ($errLine -match '^\s*AGY_ERROR:\s*(\{.*\})\s*$') {
+            $agyErrorLine = $errLine.Trim()
+            try {
+                $errJson = $ser.DeserializeObject($matches[1])
+                if ($errJson -is [Collections.Generic.IDictionary[string,object]]) {
+                    if ($errJson.ContainsKey('short_error') -and $null -ne $errJson['short_error']) { $agyShortError = [string]$errJson['short_error'] }
+                    if ($errJson.ContainsKey('reason') -and $null -ne $errJson['reason']) { $agyReason = [string]$errJson['reason'] }
+                    if ($errJson.ContainsKey('status') -and $null -ne $errJson['status']) { $agyStatus = [string]$errJson['status'] }
+                    if ($errJson.ContainsKey('retryable') -and $errJson['retryable'] -is [bool]) { $agyRetryable = if ($errJson['retryable']) { "true" } else { "false" } }
+                }
+            } catch { }
+        }
+    }
+    $finishedReason = ""
+    $resultErrorText = ""
+    if ($resultObj -is [Collections.Generic.IDictionary[string,object]]) {
+        if ($resultObj.ContainsKey('finished_reason') -and $null -ne $resultObj['finished_reason']) { $finishedReason = [string]$resultObj['finished_reason'] }
+        if ($resultObj.ContainsKey('error') -and $null -ne $resultObj['error']) { $resultErrorText = ([string]$resultObj['error'] -replace '[\r\n]+', ' ') }
+    }
+    if ($finishedReason -eq "print_timeout" -or ($process.ExitCode -eq 3 -and $agyReason -eq "print_timeout")) {
+        # A partial response that only exists in result.response (no text_delta) is written to stdout
+        # first, so the sentinel line always follows the body.
+        if (-not $anyDelta -and $resultObj -is [Collections.Generic.IDictionary[string,object]] -and $resultObj.ContainsKey('response') -and $null -ne $resultObj['response'] -and -not [string]::IsNullOrWhiteSpace([string]$resultObj['response'])) {
+            $partialText = [string]$resultObj['response']
+            [Console]::Out.Write($partialText)
+            [Console]::Out.Flush()
+            $script:StreamedToStdout = $true
+            $script:StreamedEndsWithNewline = $partialText.EndsWith("`n")
+        }
+        Fail 2 "agy timed out after ${Timeout}s"
+    }
+    if ($process.ExitCode -ne 0) {
+        $detail = if ($agyErrorLine) {
+            if ($agyShortError) {
+                $meta = @()
+                if ($agyStatus) { $meta += "status=$agyStatus" }
+                if ($agyRetryable) { $meta += "retryable=$agyRetryable" }
+                "AGY_ERROR: $agyShortError" + $(if ($meta.Count) { " (" + ($meta -join ", ") + ")" } else { "" })
+            } else { $agyErrorLine }
+        } else { $stderr.Trim() }
+        if ($finishedReason) { $detail += " (finished_reason=$finishedReason$(if ($resultErrorText) { ": $resultErrorText" }))" }
+        Fail $process.ExitCode "agy exited with status $($process.ExitCode). $detail"
+    }
 
     $snippet = $rawSnippet.ToString()
     if ($rawSnippetBytes -eq 0 -and $malformedCount -eq 0 -and -not $anyValidEvent) { Fail 1 "agy returned empty output.$(Get-StderrTail $stderr)" }
@@ -477,7 +556,9 @@ try {
         $extra = ""
         if ($deniedList.Count) { $extra += "`n[ANTIGRAVITY_DENIED_ACTIONS] $deniedText" }
         if (-not $anyDelta -and -not [string]::IsNullOrWhiteSpace($response)) { $extra += "`n" + $response.TrimEnd() }
-        Fail 1 "agy reported status $status.$extra"
+        $reasonText = ""
+        if ($finishedReason) { $reasonText = " (finished_reason=$finishedReason$(if ($resultErrorText) { ": $resultErrorText" }))" }
+        Fail 1 "agy reported status $status.$reasonText$extra"
     } elseif ([string]::IsNullOrWhiteSpace($response) -and $deniedList.Count) {
         Fail 1 "agy produced no response because tool permissions were denied in headless mode.`n[ANTIGRAVITY_DENIED_ACTIONS] $deniedText$(Get-StderrTail $stderr)"
     } elseif ([string]::IsNullOrWhiteSpace($response)) {
@@ -494,6 +575,7 @@ try {
         }
         [Console]::Out.Flush()
     }
+    if ($OwnedSettingsFile) { Remove-Item -LiteralPath $OwnedSettingsFile -Force; $OwnedSettingsFile = "" }
     if ($OwnedMediaDir) { Remove-Item -LiteralPath $OwnedMediaDir -Recurse -Force; $OwnedMediaDir = "" }
     if ($OwnedWorkDir) { Remove-Item -LiteralPath $OwnedWorkDir -Recurse -Force; $OwnedWorkDir = "" }
 } catch { Fail 1 $_.Exception.Message }

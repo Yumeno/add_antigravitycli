@@ -111,7 +111,12 @@ try {
     }
     Case "exit code preserved" { $env:FAKE_MODE="fail";$r=Run @("-Prompt","x");if($r.Code-ne 7-or$r.Text-notmatch'fake failure'){throw $r.Text} }
     Case "empty rejected" { $env:FAKE_MODE="empty";$r=Run @("-Prompt","x");if($r.Code-eq 0-or$r.Text-notmatch'empty output'){throw $r.Text} }
-    Case "timeout" { $env:FAKE_MODE="sleep";$r=Run @("-Prompt","x","-Timeout","1");if($r.Code-ne 2-or$r.Text-notmatch'timed out'){throw $r.Text} }
+    Case "timeout" {
+        # Parent kill deadline = Timeout + grace; shorten the grace so the kill path is quick to test.
+        $env:FAKE_MODE="sleep"; $env:ANTIGRAVITY_WRAPPER_KILL_GRACE="1"
+        try { $r=Run @("-Prompt","x","-Timeout","1") } finally { Remove-Item Env:ANTIGRAVITY_WRAPPER_KILL_GRACE -ErrorAction SilentlyContinue }
+        if($r.Code-ne 2-or$r.Text-notmatch'timed out'){throw $r.Text}
+    }
     Case "UTF-8 BOM" {
         foreach($f in @($Wrapper,(Join-Path (Split-Path $PSScriptRoot -Parent) "antigravity-verify.ps1"),(Join-Path (Split-Path $PSScriptRoot -Parent) "antigravity-implement.ps1"))){
             $b=[IO.File]::ReadAllBytes($f);if($b[0]-ne 0xEF-or$b[1]-ne 0xBB-or$b[2]-ne 0xBF){throw "BOM missing: $f"}
@@ -330,6 +335,157 @@ try {
         Remove-Item Env:FAKE_NO_RESULT,Env:FAKE_RESPONSE_FILE -ErrorAction SilentlyContinue
         if($r.Code-ne 1){throw "$($r.Out)`n$($r.Err)"}
         if($r.Out-notmatch[regex]::Escape("no trailing newline before error`n[ANTIGRAVITY_WRAPPER_ERROR]")){throw "sentinel not on new line: $($r.Out)"}
+    }
+    Case "agent_mode default passes settings file and no --mode" {
+        $env:FAKE_MODE="success"; $copy=Join-Path $Root "settings_copy_default.json"
+        Remove-Item -LiteralPath $copy -ErrorAction SilentlyContinue
+        $env:FAKE_SETTINGS_COPY=$copy
+        $r=RunSplit @("-Prompt","x")
+        Remove-Item Env:FAKE_SETTINGS_COPY -ErrorAction SilentlyContinue
+        if($r.Code-ne 0){throw "$($r.Out)`n$($r.Err)"}
+        $argv=@(Get-Content $env:FAKE_ARGS -Encoding UTF8)
+        if($argv-notcontains"--settings"){throw "argv missing --settings"}
+        if($argv-contains"--mode"){throw "argv must not contain --mode"}
+        if(-not (Test-Path -LiteralPath $copy)){throw "settings file content was not captured"}
+        $content=[IO.File]::ReadAllText($copy)
+        if($content-ne '{"agentMode":""}'){throw "settings content mismatch: $content"}
+        $bytes=[IO.File]::ReadAllBytes($copy); if($bytes[0]-eq 0xEF){throw "settings file must not have BOM"}
+        $path=$argv[[array]::IndexOf($argv,"--settings")+1]
+        if(-not $path.StartsWith((Join-Path $env:TEMP "antigravity-settings-"),[StringComparison]::OrdinalIgnoreCase)){throw "settings file not in TEMP: $path"}
+        if($r.Err-notmatch'ANTIGRAVITY: workdir=.* timeout=180s agent_mode=default'){throw "missing agent_mode info line: $($r.Err)"}
+    }
+    Case "agent_mode accept-edits passes --mode and no settings" {
+        $env:FAKE_MODE="success"
+        $r=RunSplit @("-Prompt","x","-AgentMode","accept-edits")
+        if($r.Code-ne 0){throw "$($r.Out)`n$($r.Err)"}
+        $argv=@(Get-Content $env:FAKE_ARGS -Encoding UTF8)
+        $i=[array]::IndexOf($argv,"--mode")
+        if($i-lt 0-or$argv[$i+1]-ne"accept-edits"){throw "argv missing --mode accept-edits"}
+        if($argv-contains"--settings"){throw "argv must not contain --settings"}
+        if($r.Err-notmatch'agent_mode=accept-edits'){throw "missing agent_mode info line: $($r.Err)"}
+    }
+    Case "agent_mode invalid values rejected" {
+        $env:FAKE_MODE="success"
+        foreach($m in @("auto","plan"," ","Default","ACCEPT-EDITS")){
+            $r=Run @("-Prompt","x","-WorkDir",$Work,"-AgentMode",$m)
+            if($r.Code-ne 1-or$r.Text-notmatch'\[ANTIGRAVITY_WRAPPER_ERROR\].*-AgentMode'){throw "mode '$m' not rejected: $($r.Text)"}
+        }
+    }
+    Case "agent_mode settings file cleaned up on success failure and timeout" {
+        $settingsTemp=Join-Path $Root "settings-temp"; New-Item -ItemType Directory -Path $settingsTemp|Out-Null
+        $previousTemp=$env:TEMP
+        try {
+            $env:TEMP=$settingsTemp
+            $env:FAKE_MODE="success"; $r=Run @("-Prompt","x","-WorkDir",$Work)
+            if($r.Code-ne 0){throw "success run failed: $($r.Text)"}
+            if(@(Get-ChildItem -LiteralPath $settingsTemp -Filter "antigravity-settings-*" -Force).Count){throw "settings file leaked after success"}
+            $env:FAKE_MODE="fail"; $r=Run @("-Prompt","x","-WorkDir",$Work)
+            if($r.Code-ne 7){throw "failure run unexpected: $($r.Text)"}
+            if(@(Get-ChildItem -LiteralPath $settingsTemp -Filter "antigravity-settings-*" -Force).Count){throw "settings file leaked after agy failure"}
+            $env:FAKE_MODE="sleep"; $env:ANTIGRAVITY_WRAPPER_KILL_GRACE="1"; $r=Run @("-Prompt","x","-WorkDir",$Work,"-Timeout","1")
+            Remove-Item Env:ANTIGRAVITY_WRAPPER_KILL_GRACE -ErrorAction SilentlyContinue
+            if($r.Code-ne 2){throw "timeout run unexpected: $($r.Text)"}
+            if(@(Get-ChildItem -LiteralPath $settingsTemp -Filter "antigravity-settings-*" -Force).Count){throw "settings file leaked after timeout"}
+        } finally { $env:TEMP=$previousTemp; $env:FAKE_MODE="success" }
+    }
+    Case "agent_mode no settings file for ShowModel and SetModel" {
+        $settingsTemp=Join-Path $Root "settings-temp2"; New-Item -ItemType Directory -Path $settingsTemp|Out-Null
+        $previousTemp=$env:TEMP
+        try {
+            $env:TEMP=$settingsTemp
+            $r=Run @("-ShowModel"); if($r.Code-ne 0){throw $r.Text}
+            $r=Run @("-SetModel","some-model"); if($r.Code-ne 0){throw $r.Text}
+            if(@(Get-ChildItem -LiteralPath $settingsTemp -Force).Count){throw "temp files created for non-agy path"}
+        } finally { $env:TEMP=$previousTemp }
+    }
+    Case "print_timeout default kill deadline is Timeout+35 and print-timeout is Timeout" {
+        $env:FAKE_MODE="success"
+        $r=RunSplit @("-Prompt","x","-Timeout","7")
+        if($r.Code-ne 0){throw "$($r.Out)`n$($r.Err)"}
+        if($r.Err-notmatch'timeout=7s .*kill_deadline=42s'){throw "kill deadline not Timeout+35: $($r.Err)"}
+        $argv=@(Get-Content $env:FAKE_ARGS -Encoding UTF8)
+        if($argv[[array]::IndexOf($argv,"--print-timeout")+1]-ne"7s"){throw "--print-timeout must equal Timeout"}
+    }
+    Case "kill grace env override and validation" {
+        $env:FAKE_MODE="success"; $env:ANTIGRAVITY_WRAPPER_KILL_GRACE="3"
+        try { $r=RunSplit @("-Prompt","x","-Timeout","7") } finally { Remove-Item Env:ANTIGRAVITY_WRAPPER_KILL_GRACE -ErrorAction SilentlyContinue }
+        if($r.Code-ne 0-or$r.Err-notmatch'kill_deadline=10s'){throw "$($r.Out)`n$($r.Err)"}
+        $env:ANTIGRAVITY_WRAPPER_KILL_GRACE="abc"
+        try { $r=Run @("-Prompt","x") } finally { Remove-Item Env:ANTIGRAVITY_WRAPPER_KILL_GRACE -ErrorAction SilentlyContinue }
+        if($r.Code-ne 1-or$r.Text-notmatch'KILL_GRACE'){throw $r.Text}
+    }
+    Case "print_timeout without partial response -> exit 2" {
+        $env:FAKE_MODE="print_timeout"
+        $r=RunSplit @("-Prompt","x","-Timeout","8")
+        Remove-Item Env:FAKE_MODE -ErrorAction SilentlyContinue
+        if($r.Code-ne 2){throw "exit $($r.Code): $($r.Out)`n$($r.Err)"}
+        if($r.Out-notmatch'\[ANTIGRAVITY_WRAPPER_ERROR\] agy timed out after 8s'){throw "missing timeout sentinel: $($r.Out)"}
+        if($r.Out-match'status 3'){throw "exit 3 leaked: $($r.Out)"}
+    }
+    Case "print_timeout partial response precedes sentinel" {
+        $env:FAKE_MODE="print_timeout"; $env:FAKE_PARTIAL="1"
+        $r=RunSplit @("-Prompt","x","-Timeout","8")
+        Remove-Item Env:FAKE_MODE,Env:FAKE_PARTIAL -ErrorAction SilentlyContinue
+        if($r.Code-ne 2){throw "exit $($r.Code): $($r.Out)`n$($r.Err)"}
+        if($r.Out-notmatch"partial answer`n\[ANTIGRAVITY_WRAPPER_ERROR\] agy timed out after 8s"){throw "partial not before sentinel on its own line: $($r.Out)"}
+        if(([regex]::Matches($r.Out,"partial answer")).Count-ne 1){throw "partial response printed more than once: $($r.Out)"}
+    }
+    Case "exit 3 API error keeps exit 3 and reports short_error" {
+        $env:FAKE_MODE="api_error"
+        $r=RunSplit @("-Prompt","x")
+        Remove-Item Env:FAKE_MODE -ErrorAction SilentlyContinue
+        if($r.Code-ne 3){throw "exit $($r.Code): $($r.Out)`n$($r.Err)"}
+        if($r.Out-notmatch'status 3'-or$r.Out-notmatch'quota exceeded for the requested model'){throw "missing short_error: $($r.Out)"}
+        if($r.Out-match'timed out'){throw "API error misreported as timeout: $($r.Out)"}
+        if($r.Out-notmatch'finished_reason=error'){throw "missing finished_reason: $($r.Out)"}
+    }
+    Case "exit 3 API error message carries status and retryable" {
+        $env:FAKE_MODE="api_error"
+        $r=RunSplit @("-Prompt","x")
+        Remove-Item Env:FAKE_MODE -ErrorAction SilentlyContinue
+        if($r.Code-ne 3){throw "exit $($r.Code)"}
+        if($r.Out-notmatch[regex]::Escape("AGY_ERROR: quota exceeded for the requested model (status=RESOURCE_EXHAUSTED, retryable=true)")){throw "missing status/retryable: $($r.Out)"}
+    }
+    Case "exit 3 API error with quotes and backslash in short_error" {
+        $env:FAKE_MODE="api_error"; $env:FAKE_SHORT_ERROR='quota "x" hit \ end'
+        $r=RunSplit @("-Prompt","x")
+        Remove-Item Env:FAKE_MODE,Env:FAKE_SHORT_ERROR -ErrorAction SilentlyContinue
+        if($r.Code-ne 3-or$r.Out-notmatch[regex]::Escape('AGY_ERROR: quota "x" hit \ end (status=')){throw "$($r.Out)`n$($r.Err)"}
+        if($r.Out-notmatch[regex]::Escape('finished_reason=error: quota "x" hit \ end')){throw "result error text missing: $($r.Out)"}
+    }
+    Case "print_timeout partial only in result.response precedes sentinel" {
+        $env:FAKE_MODE="print_timeout"; $env:FAKE_PARTIAL="result"
+        $r=RunSplit @("-Prompt","x","-Timeout","8")
+        Remove-Item Env:FAKE_MODE,Env:FAKE_PARTIAL -ErrorAction SilentlyContinue
+        if($r.Code-ne 2){throw "exit $($r.Code): $($r.Out)`n$($r.Err)"}
+        if($r.Out-notmatch"^partial answer`n\[ANTIGRAVITY_WRAPPER_ERROR\] agy timed out after 8s"){throw "unexpected stdout: $($r.Out)"}
+        if(([regex]::Matches($r.Out,"partial answer")).Count-ne 1){throw "partial printed more than once: $($r.Out)"}
+    }
+    Case "kill grace out of range rejected" {
+        $env:FAKE_MODE="success"
+        foreach($g in @("3601","99999","-1","99999999999999")){
+            $env:ANTIGRAVITY_WRAPPER_KILL_GRACE=$g
+            try { $r=Run @("-Prompt","x") } finally { Remove-Item Env:ANTIGRAVITY_WRAPPER_KILL_GRACE -ErrorAction SilentlyContinue }
+            if($r.Code-ne 1-or$r.Text-notmatch'0 to 3600'-or$r.Text-match'Cannot convert|Input string'){throw "grace '$g' not rejected cleanly: $($r.Text)"}
+        }
+        $env:ANTIGRAVITY_WRAPPER_KILL_GRACE="3600"
+        try { $r=RunSplit @("-Prompt","x","-Timeout","7") } finally { Remove-Item Env:ANTIGRAVITY_WRAPPER_KILL_GRACE -ErrorAction SilentlyContinue }
+        if($r.Code-ne 0-or$r.Err-notmatch'kill_deadline=3607s'){throw "3600 should be accepted: $($r.Err)"}
+    }
+    Case "kill grace leading zeros rejected" {
+        $env:FAKE_MODE="success"
+        foreach($g in @("08","010","00","0035")){
+            $env:ANTIGRAVITY_WRAPPER_KILL_GRACE=$g
+            try { $r=Run @("-Prompt","x") } finally { Remove-Item Env:ANTIGRAVITY_WRAPPER_KILL_GRACE -ErrorAction SilentlyContinue }
+            if($r.Code-ne 1-or$r.Text-notmatch'0 to 3600'){throw "grace '$g' not rejected: $($r.Text)"}
+        }
+    }
+    Case "result followed by slow exit is not killed (default grace)" {
+        # Timeout 2s, agy lingers 4s after the result: past Timeout but within the default +35s grace.
+        $env:FAKE_MODE="late_exit"; $env:FAKE_EXIT_DELAY="4"
+        $r=RunSplit @("-Prompt","x","-Timeout","2")
+        Remove-Item Env:FAKE_MODE,Env:FAKE_EXIT_DELAY -ErrorAction SilentlyContinue
+        if($r.Code-ne 0-or$r.Out-notmatch'fake response'){throw "exit $($r.Code): $($r.Out)`n$($r.Err)"}
     }
 } finally {
     $env:PATH=$oldPath; Remove-Item Env:ANTIGRAVITY_WRAPPER_MODEL -ErrorAction SilentlyContinue

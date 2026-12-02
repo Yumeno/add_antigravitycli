@@ -17,4 +17,4 @@ powershell -ExecutionPolicy Bypass -NoProfile -File "<解決したscripts>/antig
 bash "<解決したscripts>/antigravity-wrapper.sh" --prompt "$ARGUMENTS"
 ```
 
-失敗sentinelを回答として扱わない。`[ANTIGRAVITY_DENIED_ACTIONS]` 行は承認の要るtoolが非対話実行で自動拒否されたことを示し、回答が空で失敗したら「toolを使わず知識だけで答える」を指示に加えて再実行する。成功時は「Antigravity CLIの回答」として提示する。wrapperはboolean `--sandbox` を常に有効化するため、sandboxへmode値を渡さない。モデル名はユーザーが指定した場合だけ渡す。ファイルやdiffを送る場合は `/ask-antigravity-with-context` を使う。
+失敗sentinelを回答として扱わない。`[ANTIGRAVITY_DENIED_ACTIONS]` 行は承認の要るtoolが非対話実行で自動拒否されたことを示し、回答が空で失敗したら「toolを使わず知識だけで答える」を指示に加えて再実行する。成功時は「Antigravity CLIの回答」として提示する。wrapperはboolean `--sandbox` を常に有効化するため、sandboxへmode値を渡さない。wrapperはAgent Modeを固定する(既定はDefault。編集とシェルコマンドには承認が必要で、非対話実行では自動拒否されるため、実質的に読み取り専用として動く。`antigravity-implement` は accept-edits)。オプションは `-AgentMode` / `--agent-mode`(`default` / `accept-edits` のみ)。ワークスペース外のファイルアクセスはagyの権限判定で拒否されるが、OSの一時ディレクトリ(`%TEMP%` 等)はagy側の扱いにより対象外。モデル名はユーザーが指定した場合だけ渡す。ファイルやdiffを送る場合は `/ask-antigravity-with-context` を使う。

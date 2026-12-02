@@ -79,7 +79,8 @@ t_model() {
 t_timeout() {
     command -v timeout >/dev/null 2>&1 || return 0
     export FAKE_AGY_OUTPUT=late FAKE_AGY_SLEEP=3
-    set +e; out="$(PATH="$ROOT/bin:$PATH" bash "$WRAPPER" --prompt hi --timeout 1 2>/dev/null)"; code=$?; set -e
+    # Parent kill deadline = print-timeout + grace; shorten the grace so the kill path is quick to test.
+    set +e; out="$(ANTIGRAVITY_WRAPPER_KILL_GRACE=1 PATH="$ROOT/bin:$PATH" bash "$WRAPPER" --prompt hi --timeout 1 2>/dev/null)"; code=$?; set -e
     unset FAKE_AGY_SLEEP
     [[ $code -eq 2 && "$out" == *'timed out'* ]]
 }
@@ -411,6 +412,220 @@ t_response_file_cleanup() {
     after="$(ls "${TMPDIR:-/tmp}" 2>/dev/null | grep -c '^antigravity_response\.' || true)"
     [[ "$before" -eq "$after" ]]
 }
+t_agent_mode_default() {
+    # Default path: no --agent-mode given.
+    export FAKE_AGY_OUTPUT=ok FAKE_AGY_SETTINGS_COPY="$ROOT/settings_copy_default"
+    rm -f "$ROOT/settings_copy_default"
+    local code
+    set +e; PATH="$ROOT/bin:$PATH" bash "$WRAPPER" --prompt hi --workdir "$ROOT/work" >/dev/null 2>"$ROOT/am_err"; code=$?; set -e
+    unset FAKE_AGY_SETTINGS_COPY
+    [[ $code -eq 0 ]] || return 1
+    grep -qx -- '--settings' "$ROOT/argv" || return 1
+    ! grep -qx -- '--mode' "$ROOT/argv" || return 1
+    [[ "$(cat "$ROOT/settings_copy_default")" == '{"agentMode":""}' ]] || return 1
+    local sp; sp="$(grep -x -A1 -- '--settings' "$ROOT/argv" | tail -n 1)"
+    [[ "$sp" != "$ROOT/work"* ]] || return 1
+    grep -qE 'ANTIGRAVITY: workdir=.* agent_mode=default' "$ROOT/am_err"
+}
+t_agent_mode_accept_edits() {
+    export FAKE_AGY_OUTPUT=ok
+    local code
+    set +e; PATH="$ROOT/bin:$PATH" bash "$WRAPPER" --prompt hi --workdir "$ROOT/work" --agent-mode accept-edits >/dev/null 2>"$ROOT/am_err"; code=$?; set -e
+    [[ $code -eq 0 ]] || return 1
+    [[ "$(grep -x -A1 -- '--mode' "$ROOT/argv" | tail -n 1)" == accept-edits ]] || return 1
+    ! grep -qx -- '--settings' "$ROOT/argv" || return 1
+    grep -qF 'agent_mode=accept-edits' "$ROOT/am_err"
+}
+t_agent_mode_dangerous() {
+    export FAKE_AGY_OUTPUT=ok
+    local code
+    set +e; PATH="$ROOT/bin:$PATH" ANTIGRAVITY_ALLOW_DANGEROUS=1 bash "$WRAPPER" --prompt hi --workdir "$ROOT/work" --dangerously-skip-permissions >/dev/null 2>/dev/null; code=$?; set -e
+    [[ $code -eq 0 ]] || return 1
+    grep -qx -- '--dangerously-skip-permissions' "$ROOT/argv" && grep -qx -- '--settings' "$ROOT/argv"
+}
+t_agent_mode_invalid() {
+    export FAKE_AGY_OUTPUT=ok
+    local m out code
+    for m in auto plan Default ACCEPT-EDITS ''; do
+        set +e; out="$(PATH="$ROOT/bin:$PATH" bash "$WRAPPER" --prompt hi --workdir "$ROOT/work" --agent-mode "$m" 2>/dev/null)"; code=$?; set -e
+        [[ $code -eq 1 && "$out" == *'[ANTIGRAVITY_WRAPPER_ERROR]'*'--agent-mode'* ]] || return 1
+    done
+}
+t_agent_mode_cleanup() {
+    rm -rf "$ROOT/stmp"; mkdir -p "$ROOT/stmp"
+    local code
+    export FAKE_AGY_OUTPUT=ok
+    set +e; TMPDIR="$ROOT/stmp" PATH="$ROOT/bin:$PATH" bash "$WRAPPER" --prompt hi --workdir "$ROOT/work" >/dev/null 2>&1; code=$?; set -e
+    [[ $code -eq 0 ]] || return 1
+    [[ -z "$(find "$ROOT/stmp" -name 'antigravity_settings.*' -print -quit)" ]] || return 1
+    export FAKE_AGY_OUTPUT=partial FAKE_AGY_EXIT=42
+    set +e; TMPDIR="$ROOT/stmp" PATH="$ROOT/bin:$PATH" bash "$WRAPPER" --prompt hi --workdir "$ROOT/work" >/dev/null 2>&1; code=$?; set -e
+    unset FAKE_AGY_EXIT
+    [[ $code -eq 42 ]] || return 1
+    [[ -z "$(find "$ROOT/stmp" -name 'antigravity_settings.*' -print -quit)" ]] || return 1
+    if command -v timeout >/dev/null 2>&1; then
+        export FAKE_AGY_OUTPUT=late FAKE_AGY_SLEEP=3
+        set +e; ANTIGRAVITY_WRAPPER_KILL_GRACE=1 TMPDIR="$ROOT/stmp" PATH="$ROOT/bin:$PATH" bash "$WRAPPER" --prompt hi --workdir "$ROOT/work" --timeout 1 >/dev/null 2>&1; code=$?; set -e
+        unset FAKE_AGY_SLEEP
+        [[ $code -eq 2 ]] || return 1
+        [[ -z "$(find "$ROOT/stmp" -name 'antigravity_settings.*' -print -quit)" ]] || return 1
+    fi
+}
+t_agent_mode_no_file_without_agy() {
+    rm -rf "$ROOT/stmp2"; mkdir -p "$ROOT/stmp2"
+    TMPDIR="$ROOT/stmp2" PATH="$ROOT/bin:$PATH" bash "$WRAPPER" --show-model >/dev/null 2>&1 || return 1
+    TMPDIR="$ROOT/stmp2" PATH="$ROOT/bin:$PATH" bash "$WRAPPER" --set-model some/model >/dev/null 2>&1 || return 1
+    [[ -z "$(find "$ROOT/stmp2" -mindepth 1 -print -quit)" ]]
+}
+
+t_kill_deadline_default() {
+    export FAKE_AGY_OUTPUT=ok
+    err="$(PATH="$ROOT/bin:$PATH" bash "$WRAPPER" --prompt hi --timeout 7 2>&1 >/dev/null)" || return 1
+    [[ "$err" == *'timeout=7s'*'kill_deadline=42s'* ]] && grep -qx -- '7s' "$ROOT/argv" &&
+        err="$(PATH="$ROOT/bin:$PATH" bash "$WRAPPER" --prompt hi --timeout 7 --print-timeout 10 2>&1 >/dev/null)" &&
+        [[ "$err" == *'kill_deadline=45s'* ]] && grep -qx -- '10s' "$ROOT/argv"
+}
+t_kill_grace_env() {
+    export FAKE_AGY_OUTPUT=ok
+    err="$(ANTIGRAVITY_WRAPPER_KILL_GRACE=3 PATH="$ROOT/bin:$PATH" bash "$WRAPPER" --prompt hi --timeout 7 2>&1 >/dev/null)" || return 1
+    [[ "$err" == *'kill_deadline=10s'* ]] || return 1
+    set +e; out="$(ANTIGRAVITY_WRAPPER_KILL_GRACE=abc PATH="$ROOT/bin:$PATH" bash "$WRAPPER" --prompt hi 2>/dev/null)"; code=$?; set -e
+    [[ $code -eq 1 && "$out" == *KILL_GRACE* ]]
+}
+t_print_timeout_no_partial() {
+    export FAKE_AGY_MODE=print_timeout
+    set +e; out="$(PATH="$ROOT/bin:$PATH" bash "$WRAPPER" --prompt hi --timeout 8 2>/dev/null)"; code=$?; set -e
+    unset FAKE_AGY_MODE
+    [[ $code -eq 2 && "$out" == *'[ANTIGRAVITY_WRAPPER_ERROR] agy CLI timed out after 8s'* && "$out" != *'non-zero status'* ]]
+}
+t_print_timeout_partial() {
+    export FAKE_AGY_MODE=print_timeout FAKE_AGY_PARTIAL=1
+    set +e; out="$(PATH="$ROOT/bin:$PATH" bash "$WRAPPER" --prompt hi --timeout 8 2>/dev/null)"; code=$?; set -e
+    unset FAKE_AGY_MODE FAKE_AGY_PARTIAL
+    local expected=$'partial answer\n[ANTIGRAVITY_WRAPPER_ERROR] agy CLI timed out after 8s'
+    [[ $code -eq 2 && "$out" == "$expected"* ]] && [[ "$(printf '%s' "$out" | grep -c 'partial answer')" -eq 1 ]]
+}
+t_print_timeout_separate_option() {
+    export FAKE_AGY_MODE=print_timeout
+    set +e; out="$(PATH="$ROOT/bin:$PATH" bash "$WRAPPER" --prompt hi --timeout 100 --print-timeout 8 2>/dev/null)"; code=$?; set -e
+    unset FAKE_AGY_MODE
+    [[ $code -eq 2 && "$out" == *'timed out after 8s'* ]]
+}
+t_exit3_api_error() {
+    export FAKE_AGY_MODE=api_error
+    set +e; out="$(PATH="$ROOT/bin:$PATH" bash "$WRAPPER" --prompt hi 2>/dev/null)"; code=$?; set -e
+    unset FAKE_AGY_MODE
+    [[ $code -eq 3 && "$out" == *'status: 3'* && "$out" == *'quota exceeded for the requested model'* &&
+        "$out" == *'finished_reason=error'* && "$out" != *'timed out'* ]]
+}
+t_slow_exit_after_result() {
+    # --timeout 2s, agy lingers 4s after the result: past the timeout but within the default +35s grace.
+    export FAKE_AGY_OUTPUT=ok FAKE_AGY_EXIT_DELAY=4
+    set +e; out="$(PATH="$ROOT/bin:$PATH" bash "$WRAPPER" --prompt hi --timeout 2 2>/dev/null)"; code=$?; set -e
+    unset FAKE_AGY_EXIT_DELAY
+    [[ $code -eq 0 && "$out" == *ok* ]]
+}
+t_exit3_status_retryable() {
+    export FAKE_AGY_MODE=api_error
+    set +e; out="$(PATH="$ROOT/bin:$PATH" bash "$WRAPPER" --prompt hi 2>/dev/null)"; code=$?; set -e
+    unset FAKE_AGY_MODE
+    [[ $code -eq 3 && "$out" == *'AGY_ERROR: quota exceeded for the requested model (status=RESOURCE_EXHAUSTED, retryable=true)'* ]]
+}
+# Escaped quote and backslash inside short_error / result.error, for each usable JSON tool.
+t_exit3_escaped_values() {
+    local tool out code
+    printf '%s' 'quota \"x\" hit \\ end' >"$ROOT/short_error.json"
+    export FAKE_AGY_MODE=api_error FAKE_AGY_SHORT_ERROR_FILE="$ROOT/short_error.json"
+    for tool in python3 python node jq; do
+        tool_is_usable "$tool" || continue
+        set +e; out="$(ANTIGRAVITY_WRAPPER_JSON_TOOL=$tool PATH="$ROOT/bin:$PATH" bash "$WRAPPER" --prompt hi 2>/dev/null)"; code=$?; set -e
+        if [[ $code -ne 3 || "$out" != *'AGY_ERROR: quota "x" hit \ end (status='* ]]; then
+            unset FAKE_AGY_MODE FAKE_AGY_SHORT_ERROR_FILE; printf '  [%s] %s\n' "$tool" "$out"; return 1
+        fi
+        # python3/python/node report the result's `error` too (stream path); jq reads the buffered result.
+        [[ "$out" == *'finished_reason=error: quota "x" hit \ end'* ]] || { unset FAKE_AGY_MODE FAKE_AGY_SHORT_ERROR_FILE; printf '  [%s] %s\n' "$tool" "$out"; return 1; }
+    done
+    # No JSON tool: sed fallback; the value is left JSON-escaped but must not come back empty.
+    set +e; out="$(ANTIGRAVITY_WRAPPER_JSON_TOOL=none PATH="$ROOT/bin:$PATH" bash "$WRAPPER" --prompt hi 2>/dev/null)"; code=$?; set -e
+    unset FAKE_AGY_MODE FAKE_AGY_SHORT_ERROR_FILE
+    [[ $code -eq 3 && "$out" == *'AGY_ERROR: quota \"x\" hit \\ end (status=RESOURCE_EXHAUSTED, retryable=true)'* ]]
+}
+t_jq_buffered_exit3() {
+    tool_is_usable jq || return 0
+    local out code
+    export FAKE_AGY_MODE=print_timeout FAKE_AGY_PARTIAL=1
+    set +e; out="$(ANTIGRAVITY_WRAPPER_JSON_TOOL=jq PATH="$ROOT/bin:$PATH" bash "$WRAPPER" --prompt hi --timeout 8 2>/dev/null)"; code=$?; set -e
+    unset FAKE_AGY_PARTIAL
+    local expected=$'partial answer\n[ANTIGRAVITY_WRAPPER_ERROR] agy CLI timed out after 8s'
+    [[ $code -eq 2 && "$out" == "$expected"* && "$out" != *conversation_id* ]] || { unset FAKE_AGY_MODE; printf '  %s\n' "$out"; return 1; }
+    export FAKE_AGY_MODE=print_timeout
+    set +e; out="$(ANTIGRAVITY_WRAPPER_JSON_TOOL=jq PATH="$ROOT/bin:$PATH" bash "$WRAPPER" --prompt hi --timeout 8 2>/dev/null)"; code=$?; set -e
+    [[ $code -eq 2 && "$out" == '[ANTIGRAVITY_WRAPPER_ERROR] agy CLI timed out after 8s'* ]] || { unset FAKE_AGY_MODE; printf '  %s\n' "$out"; return 1; }
+    export FAKE_AGY_MODE=api_error
+    set +e; out="$(ANTIGRAVITY_WRAPPER_JSON_TOOL=jq PATH="$ROOT/bin:$PATH" bash "$WRAPPER" --prompt hi 2>/dev/null)"; code=$?; set -e
+    unset FAKE_AGY_MODE
+    [[ $code -eq 3 && "$out" == '[ANTIGRAVITY_WRAPPER_ERROR]'*'(status=RESOURCE_EXHAUSTED, retryable=true)'* && "$out" != *conversation_id* ]]
+}
+t_kill_grace_range() {
+    export FAKE_AGY_OUTPUT=ok
+    local g out code
+    for g in 3601 99999 -1 99999999999999; do
+        set +e; out="$(ANTIGRAVITY_WRAPPER_KILL_GRACE=$g PATH="$ROOT/bin:$PATH" bash "$WRAPPER" --prompt hi 2>/dev/null)"; code=$?; set -e
+        [[ $code -eq 1 && "$out" == *'0 to 3600'* ]] || return 1
+    done
+    err="$(ANTIGRAVITY_WRAPPER_KILL_GRACE=3600 PATH="$ROOT/bin:$PATH" bash "$WRAPPER" --prompt hi --timeout 7 2>&1 >/dev/null)" &&
+        [[ "$err" == *'kill_deadline=3607s'* ]]
+}
+t_print_timeout_partial_result_only() {
+    # No text_delta streamed; the partial response exists only in result.response (stream path).
+    local out code expected=$'partial answer\n[ANTIGRAVITY_WRAPPER_ERROR] agy CLI timed out after 8s'
+    export FAKE_AGY_MODE=print_timeout FAKE_AGY_PARTIAL=result
+    set +e; out="$(PATH="$ROOT/bin:$PATH" bash "$WRAPPER" --prompt hi --timeout 8 2>/dev/null)"; code=$?; set -e
+    unset FAKE_AGY_MODE FAKE_AGY_PARTIAL
+    [[ $code -eq 2 && "$out" == "$expected"* && "$(printf '%s' "$out" | grep -c 'partial answer')" -eq 1 ]]
+}
+t_exit0_print_timeout_body_before_sentinel() {
+    local out code expected=$'partial answer\n[ANTIGRAVITY_WRAPPER_ERROR] agy CLI timed out after 8s'
+    export FAKE_AGY_MODE=print_timeout FAKE_AGY_PARTIAL=result FAKE_AGY_EXIT_CODE=0
+    set +e; out="$(PATH="$ROOT/bin:$PATH" bash "$WRAPPER" --prompt hi --timeout 8 2>/dev/null)"; code=$?; set -e
+    unset FAKE_AGY_MODE FAKE_AGY_PARTIAL FAKE_AGY_EXIT_CODE
+    [[ $code -eq 2 && "$out" == "$expected"* ]]
+}
+t_status_timeout_body_before_sentinel() {
+    tool_is_usable jq || return 0
+    local out code expected=$'partial text\n[ANTIGRAVITY_WRAPPER_ERROR] agy reported status TIMEOUT.'
+    export FAKE_AGY_OUTPUT='partial text' FAKE_AGY_STATUS=TIMEOUT
+    set +e; out="$(ANTIGRAVITY_WRAPPER_JSON_TOOL=jq PATH="$ROOT/bin:$PATH" bash "$WRAPPER" --prompt hi 2>/dev/null)"; code=$?; set -e
+    unset FAKE_AGY_STATUS
+    [[ $code -eq 2 && "$out" == "$expected"* ]]
+}
+t_bom_json_response() {
+    tool_is_usable jq || return 0
+    local out code expected=$'partial answer\n[ANTIGRAVITY_WRAPPER_ERROR] agy CLI timed out after 8s'
+    export FAKE_AGY_BOM=1 FAKE_AGY_MODE=print_timeout FAKE_AGY_PARTIAL=1
+    set +e; out="$(ANTIGRAVITY_WRAPPER_JSON_TOOL=jq PATH="$ROOT/bin:$PATH" bash "$WRAPPER" --prompt hi --timeout 8 2>/dev/null)"; code=$?; set -e
+    [[ $code -eq 2 && "$out" == "$expected"* ]] || { unset FAKE_AGY_BOM FAKE_AGY_MODE FAKE_AGY_PARTIAL; printf '  %s\n' "$out"; return 1; }
+    export FAKE_AGY_MODE=api_error
+    set +e; out="$(ANTIGRAVITY_WRAPPER_JSON_TOOL=jq PATH="$ROOT/bin:$PATH" bash "$WRAPPER" --prompt hi 2>/dev/null)"; code=$?; set -e
+    unset FAKE_AGY_BOM FAKE_AGY_MODE FAKE_AGY_PARTIAL
+    [[ $code -eq 3 && "$out" == *'(status=RESOURCE_EXHAUSTED, retryable=true) (finished_reason=error'* ]]
+}
+t_text_mode_not_misclassified() {
+    local out code
+    export FAKE_AGY_OUTPUT='model said "finished_reason": "print_timeout" here' FAKE_AGY_EXIT=5
+    set +e; out="$(ANTIGRAVITY_WRAPPER_JSON_TOOL=none PATH="$ROOT/bin:$PATH" bash "$WRAPPER" --prompt hi 2>/dev/null)"; code=$?; set -e
+    unset FAKE_AGY_EXIT
+    [[ $code -eq 5 && "$out" != *'timed out'* && "$out" != *'finished_reason=print_timeout'*'non-zero'* ]]
+}
+t_kill_grace_leading_zero() {
+    export FAKE_AGY_OUTPUT=ok
+    local g out code
+    for g in 08 010 00 0035; do
+        set +e; out="$(ANTIGRAVITY_WRAPPER_KILL_GRACE=$g PATH="$ROOT/bin:$PATH" bash "$WRAPPER" --prompt hi 2>/dev/null)"; code=$?; set -e
+        [[ $code -eq 1 && "$out" == *'0 to 3600'* ]] || return 1
+    done
+    ANTIGRAVITY_WRAPPER_KILL_GRACE=0 PATH="$ROOT/bin:$PATH" bash "$WRAPPER" --prompt hi >/dev/null 2>&1
+}
 check stdin_is_not_argv t_stdin
 check expected_cli_arguments t_args
 check ordered_mixed_media_staging t_media
@@ -447,5 +662,28 @@ check parser_failure_propagated t_parser_failure_propagated
 check error_sentinel_on_new_line t_error_sentinel_on_new_line
 check jq_fallback_buffered t_jq_fallback_buffered
 check response_file_cleanup t_response_file_cleanup
+check agent_mode_default t_agent_mode_default
+check agent_mode_accept_edits t_agent_mode_accept_edits
+check agent_mode_dangerous_path t_agent_mode_dangerous
+check agent_mode_invalid_rejected t_agent_mode_invalid
+check agent_mode_settings_cleanup t_agent_mode_cleanup
+check agent_mode_no_file_without_agy t_agent_mode_no_file_without_agy
+check kill_deadline_default t_kill_deadline_default
+check kill_grace_env t_kill_grace_env
+check print_timeout_no_partial t_print_timeout_no_partial
+check print_timeout_partial t_print_timeout_partial
+check print_timeout_separate_option t_print_timeout_separate_option
+check exit3_api_error t_exit3_api_error
+check slow_exit_after_result t_slow_exit_after_result
+check exit3_status_retryable t_exit3_status_retryable
+check exit3_escaped_values t_exit3_escaped_values
+check jq_buffered_exit3 t_jq_buffered_exit3
+check kill_grace_range t_kill_grace_range
+check print_timeout_partial_result_only t_print_timeout_partial_result_only
+check exit0_print_timeout_body_before_sentinel t_exit0_print_timeout_body_before_sentinel
+check status_timeout_body_before_sentinel t_status_timeout_body_before_sentinel
+check bom_json_response t_bom_json_response
+check text_mode_not_misclassified t_text_mode_not_misclassified
+check kill_grace_leading_zero t_kill_grace_leading_zero
 printf 'Passed: %d / %d\n' "$passed" "$total"
 [[ "$passed" -eq "$total" ]]
