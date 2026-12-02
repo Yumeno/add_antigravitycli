@@ -68,7 +68,6 @@ PRINT_TIMEOUT=''
 SANDBOX=1
 SET_MODEL=''
 SHOW_MODEL=0
-DANGEROUS=0
 AGENT_MODE=default
 SETTINGS_FILE=''
 ATTACHMENTS=()
@@ -85,7 +84,6 @@ while [[ $# -gt 0 ]]; do
         --print-timeout) need_value "$1" "$(( $# - 1 ))"; PRINT_TIMEOUT="$2"; shift 2 ;;
         --agent-mode) need_value "$1" "$(( $# - 1 ))"; AGENT_MODE="$2"; shift 2 ;;
         --sandbox) SANDBOX=1; shift ;;
-        --dangerously-skip-permissions) DANGEROUS=1; shift ;;
         --set-model) need_value "$1" "$(( $# - 1 ))"; SET_MODEL="$2"; shift 2 ;;
         --show-model) SHOW_MODEL=1; shift ;;
         *) die 1 "Unknown option: $1" ;;
@@ -151,8 +149,6 @@ KILL_GRACE="${ANTIGRAVITY_WRAPPER_KILL_GRACE:-35}"
 [[ "$KILL_GRACE" =~ ^(0|[1-9][0-9]{0,3})$ && "$KILL_GRACE" -le 3600 ]] ||
     die 1 "ANTIGRAVITY_WRAPPER_KILL_GRACE must be an integer from 0 to 3600 (got: '$KILL_GRACE')."
 PARENT_TIMEOUT=$(( PRINT_TIMEOUT + KILL_GRACE ))
-[[ "$DANGEROUS" -eq 0 || "${ANTIGRAVITY_ALLOW_DANGEROUS:-}" == 1 ]] ||
-    die 1 '--dangerously-skip-permissions requires ANTIGRAVITY_ALLOW_DANGEROUS=1.'
 command -v agy >/dev/null 2>&1 || die 127 'agy CLI was not found in PATH.'
 if [[ "${#ATTACHMENTS[@]}" -gt 0 ]]; then
     command -v file >/dev/null 2>&1 || die 127 "'file' command is required to validate media attachments."
@@ -281,21 +277,25 @@ ARGS+=(--new-project --add-dir "$WORKDIR")
 [[ -z "$MEDIA_DIR" ]] || ARGS+=(--add-dir "$MEDIA_DIR")
 [[ -z "$MODEL" ]] || ARGS+=(--model "$MODEL")
 [[ "$SANDBOX" -eq 0 ]] || ARGS+=(--sandbox)
-# Agent Mode is pinned explicitly. "default" goes through a wrapper-owned settings file kept outside
-# the workdir (agy has no --mode value for it); "accept-edits" uses --mode.
+# Agent Mode is pinned explicitly. A wrapper-owned settings file kept outside the workdir is always
+# passed: it pins permissions.allow to empty so the user's allow list never applies (shell commands
+# are denied in every mode), and for "default" it also selects the mode (agy has no --mode value for
+# it). "accept-edits" additionally uses --mode.
+SETTINGS_JSON='{"permissions":{"allow":[]}}'
 if [[ "$AGENT_MODE" == accept-edits ]]; then
     ARGS+=(--mode accept-edits)
 else
-    SETTINGS_FILE="$(mktemp "${TMPDIR:-/tmp}/antigravity_settings.XXXXXX")" ||
-        die 1 'Unable to create temporary settings file.'
-    printf '%s' '{"agentMode":""}' >"$SETTINGS_FILE" ||
-        die 1 'Unable to write temporary settings file.'
-    ARGS+=(--settings "$SETTINGS_FILE")
+    SETTINGS_JSON='{"agentMode":"","permissions":{"allow":[]}}'
 fi
-[[ "$DANGEROUS" -eq 0 ]] || ARGS+=(--dangerously-skip-permissions)
+SETTINGS_FILE="$(mktemp "${TMPDIR:-/tmp}/antigravity_settings.XXXXXX")" ||
+    die 1 'Unable to create temporary settings file.'
+printf '%s' "$SETTINGS_JSON" >"$SETTINGS_FILE" ||
+    die 1 'Unable to write temporary settings file.'
+chmod 600 "$SETTINGS_FILE" 2>/dev/null || true
+ARGS+=(--settings "$SETTINGS_FILE")
 [[ -z "$MODEL" ]] || printf 'MODEL: %s\n' "$MODEL" >&2
-printf 'ANTIGRAVITY: workdir=%s timeout=%ss sandbox=%s dangerous=%s agent_mode=%s kill_deadline=%ss drain_grace=%ss\n' \
-    "$WORKDIR" "$TIMEOUT" "$SANDBOX" "$DANGEROUS" "$AGENT_MODE" "$PARENT_TIMEOUT" "$KILL_GRACE" >&2
+printf 'ANTIGRAVITY: workdir=%s timeout=%ss sandbox=%s agent_mode=%s kill_deadline=%ss drain_grace=%ss\n' \
+    "$WORKDIR" "$TIMEOUT" "$SANDBOX" "$AGENT_MODE" "$PARENT_TIMEOUT" "$KILL_GRACE" >&2
 
 # Probe once whether the available `timeout`/`gtimeout` binary supports `-k`/`--kill-after`: GNU
 # coreutils does, some minimal builds (e.g. busybox) do not. When supported, a lingering child that

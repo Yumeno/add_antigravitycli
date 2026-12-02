@@ -26,7 +26,7 @@ try {
     $argsSeen=Get-Content $env:FAKE_ARGS;if($argsSeen-notcontains"--sandbox"){throw "missing --sandbox"}
     if($argsSeen-contains"--dangerously-skip-permissions"){throw "unsafe flag present"}
     $modeIdx=[array]::IndexOf(@($argsSeen),"--mode");if($modeIdx-lt 0-or@($argsSeen)[$modeIdx+1]-ne"accept-edits"){throw "implement must pass --mode accept-edits"}
-    if($argsSeen-contains"--settings"){throw "implement must not pass --settings"}
+    if($argsSeen-notcontains"--settings"){throw "implement must pass wrapper-owned --settings (allow list pinned empty)"}
     # wrapper failure (stderr + exit 7): verify still runs after the wrapper output, exit code is preserved
     $env:FAKE_MODE="fail"
     $o=& powershell -NoProfile -ExecutionPolicy Bypass -File $Script -SpecFile $Spec -Repo $Repo 2>&1

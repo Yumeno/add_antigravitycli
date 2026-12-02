@@ -348,20 +348,29 @@ try {
         if($argv-contains"--mode"){throw "argv must not contain --mode"}
         if(-not (Test-Path -LiteralPath $copy)){throw "settings file content was not captured"}
         $content=[IO.File]::ReadAllText($copy)
-        if($content-ne '{"agentMode":""}'){throw "settings content mismatch: $content"}
+        if($content-ne '{"agentMode":"","permissions":{"allow":[]}}'){throw "settings content mismatch: $content"}
         $bytes=[IO.File]::ReadAllBytes($copy); if($bytes[0]-eq 0xEF){throw "settings file must not have BOM"}
         $path=$argv[[array]::IndexOf($argv,"--settings")+1]
         if(-not $path.StartsWith((Join-Path $env:TEMP "antigravity-settings-"),[StringComparison]::OrdinalIgnoreCase)){throw "settings file not in TEMP: $path"}
         if($r.Err-notmatch'ANTIGRAVITY: workdir=.* timeout=180s agent_mode=default'){throw "missing agent_mode info line: $($r.Err)"}
     }
-    Case "agent_mode accept-edits passes --mode and no settings" {
-        $env:FAKE_MODE="success"
+    Case "agent_mode accept-edits passes --mode and allow-empty settings" {
+        $env:FAKE_MODE="success"; $copy=Join-Path $Root "settings_copy_accept.json"
+        Remove-Item -LiteralPath $copy -ErrorAction SilentlyContinue
+        $env:FAKE_SETTINGS_COPY=$copy
         $r=RunSplit @("-Prompt","x","-AgentMode","accept-edits")
+        Remove-Item Env:FAKE_SETTINGS_COPY -ErrorAction SilentlyContinue
         if($r.Code-ne 0){throw "$($r.Out)`n$($r.Err)"}
         $argv=@(Get-Content $env:FAKE_ARGS -Encoding UTF8)
         $i=[array]::IndexOf($argv,"--mode")
         if($i-lt 0-or$argv[$i+1]-ne"accept-edits"){throw "argv missing --mode accept-edits"}
-        if($argv-contains"--settings"){throw "argv must not contain --settings"}
+        if($argv-notcontains"--settings"){throw "argv missing --settings"}
+        if(-not (Test-Path -LiteralPath $copy)){throw "settings file content was not captured"}
+        $content=[IO.File]::ReadAllText($copy)
+        if($content-ne '{"permissions":{"allow":[]}}'){throw "settings content mismatch: $content"}
+        $bytes=[IO.File]::ReadAllBytes($copy); if($bytes[0]-eq 0xEF){throw "settings file must not have BOM"}
+        $path=$argv[[array]::IndexOf($argv,"--settings")+1]
+        if(-not $path.StartsWith((Join-Path $env:TEMP "antigravity-settings-"),[StringComparison]::OrdinalIgnoreCase)){throw "settings file not in TEMP: $path"}
         if($r.Err-notmatch'agent_mode=accept-edits'){throw "missing agent_mode info line: $($r.Err)"}
     }
     Case "agent_mode invalid values rejected" {
@@ -386,7 +395,37 @@ try {
             Remove-Item Env:ANTIGRAVITY_WRAPPER_KILL_GRACE -ErrorAction SilentlyContinue
             if($r.Code-ne 2){throw "timeout run unexpected: $($r.Text)"}
             if(@(Get-ChildItem -LiteralPath $settingsTemp -Filter "antigravity-settings-*" -Force).Count){throw "settings file leaked after timeout"}
-        } finally { $env:TEMP=$previousTemp; $env:FAKE_MODE="success" }
+            # accept-edits: prove each run really created a settings file (fake-agy copies it) before checking removal.
+            $copy=Join-Path $Root "settings_copy_cleanup.json"
+            $env:FAKE_SETTINGS_COPY=$copy
+            Remove-Item -LiteralPath $copy -ErrorAction SilentlyContinue
+            $env:FAKE_MODE="success"; $r=Run @("-Prompt","x","-WorkDir",$Work,"-AgentMode","accept-edits")
+            if($r.Code-ne 0){throw "accept-edits success run failed: $($r.Text)"}
+            if(-not (Test-Path -LiteralPath $copy)){throw "accept-edits success: settings file was never created"}
+            if(@(Get-ChildItem -LiteralPath $settingsTemp -Filter "antigravity-settings-*" -Force).Count){throw "settings file leaked after accept-edits success"}
+            Remove-Item -LiteralPath $copy -ErrorAction SilentlyContinue
+            $env:FAKE_MODE="fail"; $r=Run @("-Prompt","x","-WorkDir",$Work,"-AgentMode","accept-edits")
+            if($r.Code-ne 7){throw "accept-edits failure run unexpected: $($r.Text)"}
+            if(-not (Test-Path -LiteralPath $copy)){throw "accept-edits failure: settings file was never created"}
+            if(@(Get-ChildItem -LiteralPath $settingsTemp -Filter "antigravity-settings-*" -Force).Count){throw "settings file leaked after accept-edits failure"}
+            Remove-Item -LiteralPath $copy -ErrorAction SilentlyContinue
+            $env:FAKE_MODE="sleep"; $env:ANTIGRAVITY_WRAPPER_KILL_GRACE="1"; $r=Run @("-Prompt","x","-WorkDir",$Work,"-AgentMode","accept-edits","-Timeout","1")
+            Remove-Item Env:ANTIGRAVITY_WRAPPER_KILL_GRACE -ErrorAction SilentlyContinue
+            if($r.Code-ne 2){throw "accept-edits timeout run unexpected: $($r.Text)"}
+            if(-not (Test-Path -LiteralPath $copy)){throw "accept-edits timeout: settings file was never created"}
+            if(@(Get-ChildItem -LiteralPath $settingsTemp -Filter "antigravity-settings-*" -Force).Count){throw "settings file leaked after accept-edits timeout"}
+            Remove-Item Env:FAKE_SETTINGS_COPY -ErrorAction SilentlyContinue
+            # Early failure after the settings file is written but before agy starts (cmd.exe dispatch rejects an unsafe path).
+            # The run below cannot observe the file, so pin the code order: settings are written before the dispatch check.
+            $src=[IO.File]::ReadAllText($Wrapper); $iSettings=$src.IndexOf('$OwnedSettingsFile = Join-Path'); $iDispatch=$src.IndexOf('Unsafe character in argument for cmd.exe dispatch')
+            if($iSettings-lt 0-or$iDispatch-lt 0-or$iSettings-gt$iDispatch){throw "settings file must be created before the cmd.exe dispatch check ($iSettings, $iDispatch)"}
+            $unsafeWork=Join-Path $Root "unsafe&cleanup"; New-Item -ItemType Directory -Path $unsafeWork -Force|Out-Null
+            foreach($m in @("default","accept-edits")){
+                $r=Run @("-Prompt","x","-WorkDir",$unsafeWork,"-AgentMode",$m)
+                if($r.Code-ne 1-or$r.Text-notmatch'Unsafe character in argument for cmd.exe dispatch'){throw "early failure ($m) unexpected: $($r.Text)"}
+                if(@(Get-ChildItem -LiteralPath $settingsTemp -Filter "antigravity-settings-*" -Force).Count){throw "settings file leaked after early failure ($m)"}
+            }
+        } finally { Remove-Item Env:FAKE_SETTINGS_COPY -ErrorAction SilentlyContinue; $env:TEMP=$previousTemp; $env:FAKE_MODE="success" }
     }
     Case "agent_mode no settings file for ShowModel and SetModel" {
         $settingsTemp=Join-Path $Root "settings-temp2"; New-Item -ItemType Directory -Path $settingsTemp|Out-Null

@@ -18,8 +18,9 @@ Claude CodeまたはCodexからAntigravity CLIへ質問、レビュー、実装�
 
 ## 前提条件
 
-- Antigravity CLI（`agy`）**1.5.8 以降**がインストール・認証済みであること。動作確認は 1.5.21。
-  - wrapper は `--disable-slash-commands`(1.1.9 で追加)を常に付け、Agent Mode の固定に `--settings` / `--mode` を使う。`--settings` の導入版は changelog に明記がなく、存在を確認できる最古の版が 1.5.8。それ未満では未知のフラグとして起動時エラーになり得る
+- Antigravity CLI（`agy`）**1.5.8 以降**がインストール・認証済みであること。動作確認は 1.5.21 / 1.5.22(範囲は下記)。
+  - wrapper は `--disable-slash-commands`(1.1.9 で追加)を常に付け、Agent Mode と `permissions.allow` の固定に `--settings` / `--mode` を使う。`--settings` の導入版は changelog に明記がなく、存在を確認できる最古の版が 1.5.8。それ未満では未知のフラグとして起動時エラーになり得る
+  - `permissions.allow` を空に固定する挙動(accept-edits での `--mode` との併用を含む)は 1.5.22 で実測した。それ未満の版では未検証。固定が効かない版では、ユーザー設定の `allow` が非対話実行にも効く可能性がある
   - 1.5.21 で再実測したのは Agent Mode の固定、タイムアウト、画像生成、運用上の注意(下記)。それ以外の記述は、特記がない限り 1.2.7 時点の実測
 - Windows PowerShell 5.1+、またはbash
 - 実装委任では対象が現在の作業ディレクトリのGitリポジトリ（ユーザーが作業中のプロジェクト）で、開始時点のworktreeがcleanであること。委任のためにリポジトリを新規作成しない（同一セッションの再委任は helper の `-Session` / `--session` で継続可能）
@@ -111,7 +112,8 @@ Claude Codeでは `/ask-antigravity ...` のように呼び出します。
 
 - プロンプトはコマンドラインへ直接展開せず、wrapperが安全な入力経路でCLIへ渡します。
 - wrapperは値を取らないboolean `agy --sandbox` を常に有効化します。`read-only` や `workspace-write` のようなmode値は渡しません。
-- wrapperはAgent Modeを固定します。既定は Default で、wrapper所有の一時settingsファイル(作業ディレクトリの外、実行後に削除)経由で `agy --settings` に渡します。Default ではファイルの編集とシェルコマンドに承認が必要で、非対話実行では承認できないため自動拒否されます。つまり実質的に読み取り専用として動きます(1.5.21 で実測したのは編集の拒否。シェルコマンドの拒否は accept-edits で実測)。`antigravity-implement` は `accept-edits`(`agy --mode accept-edits`)を使い、ワークスペース内の編集だけが承認なしで通ります。切り替えは `-AgentMode` / `--agent-mode`(許可値は `default` と `accept-edits` のみ)。ワークスペース外のファイルアクセスはagyの権限判定で拒否されますが、OSの一時ディレクトリ(`%TEMP%` 等)はagy側の扱いにより対象外です。
+- wrapperは常に、wrapper所有の一時settingsファイル(作業ディレクトリの外、実行後に削除)を `agy --settings` に渡し、`permissions.allow` を空に固定します。ユーザーの agy 設定の allow リストは headless 実行に持ち込まれず、シェルコマンドはどのモードでも拒否されます。ユーザー設定の `permissions.deny` は引き続き有効です。実測したのはユーザー設定ファイル `~/.gemini/antigravity-cli/settings.json` で(1.5.22)、`~/.gemini/config/` 配下など、ほかの設定経路は未検証です。
+- wrapperはAgent Modeを固定します。既定は Default で、同じ一時settingsファイルの `agentMode` で指定します(`accept-edits` は `--mode` と `permissions.allow` 空のsettingsを併用)。Default ではファイルの編集とシェルコマンドに承認が必要で、非対話実行では承認できないため自動拒否されます。つまり実質的に読み取り専用として動きます(1.5.21 で実測したのは編集の拒否。シェルコマンドの拒否は、1.5.21 では accept-edits で、1.5.22 では両モードで実測)。`antigravity-implement` は `accept-edits`(`agy --mode accept-edits`)を使い、ワークスペース内の編集だけが承認なしで通ります。切り替えは `-AgentMode` / `--agent-mode`(許可値は `default` と `accept-edits` のみ)。ワークスペース外のファイルアクセスはagyの権限判定で拒否されますが、OSの一時ディレクトリ(`%TEMP%` 等)はagy側の扱いにより対象外です。
 - コンテキストは依頼に必要な範囲だけを外部サービスへ送信します。
 - `-Timeout` / `--timeout` は agy に作業させる時間で、`agy --print-timeout` に渡します。wrapper は agy の終了処理(結果出力後に最大30秒)を待つため、親側の強制終了はその時間に35秒を足した時点で行います(bash版で `--print-timeout` を別指定した場合は、その値に35秒を足します)。タイムアウトは終了コード2と `[ANTIGRAVITY_WRAPPER_ERROR] agy ... timed out after ...` で報告します。agy 側の打ち切り(終了コード3、`finished_reason` が `print_timeout`)も同じ扱いで、部分応答があれば先に出力します。タイムアウト以外の agy の終了コード3(API・agent エラー)は終了コード3のまま、`AGY_ERROR` の内容をエラー行に含めます。
 - agy の子孫プロセス(コマンド・MCP・サブエージェントなど)が stdout / stderr を握ったまま残っても、wrapper は出力の読み取りを待ち続けません(issue #31)。残った子孫プロセス自体は止めません。
@@ -122,7 +124,7 @@ Claude Codeでは `/ask-antigravity ...` のように呼び出します。
 - mediaは元ファイルを直接workspaceへ公開せず、wrapper所有の一時workspaceへcopyします。順序、元ファイル名、MIME、byte数をmanifest化します。
 - ディレクトリ、symlink / reparse point、認識できない形式を拒否します。未検証形式を暗黙変換しません。
 - helperの失敗sentinelとLLM回答を区別します。wrapper は `agy --output-format stream-json` を逐次解析して本文を到着順に出力し(tool の開始・完了は stderr の `ANTIGRAVITY: tool=...` 行)、headless で自動拒否された tool 権限(`denied_actions`)を `[ANTIGRAVITY_DENIED_ACTIONS]` 行で常に可視化します。応答が空で拒否がある場合は `[ANTIGRAVITY_WRAPPER_ERROR]` で失敗します。
-- 実装委任前にclean treeとsnapshotを確認し、実行後はGit diffとテストを呼び出し元が独立検収します。wrapper が Agent Mode を Default / accept-edits に固定するため、非対話実行では agent のシェルコマンドは自動拒否されます(1.5.21 で実測)。そのためテストは呼び出し元が実行し、失敗ログを添えて同じセッションで再委任します（helper はセッションが記録した差分以外の変更があれば停止します）。
+- 実装委任前にclean treeとsnapshotを確認し、実行後はGit diffとテストを呼び出し元が独立検収します。wrapper が Agent Mode を Default / accept-edits に固定するため、非対話実行では agent のシェルコマンドは自動拒否されます(1.5.21 で実測)。wrapper が `permissions.allow` を空に固定するため、ユーザーの agy 設定(`~/.gemini/antigravity-cli/settings.json`)の `allow` に関係なく拒否されます(1.5.22 で実測)。そのためテストは呼び出し元が実行し、失敗ログを添えて同じセッションで再委任します（helper はセッションが記録した差分以外の変更があれば停止します）。
 - 実装委任時の共通制約は `scripts/antigravity-implement-safety.txt` で管理します。
 - Windows の `.cmd` / `.bat` dispatch では、`WorkDir` などの引数にcmd.exe特殊文字を含めないでください。該当する入力はfail-closedで拒否します。
 - commit、push、PR作成、既存変更の破棄、権限拡大は自動実行しません。

@@ -248,16 +248,20 @@ $agyArgs = @(
     "--disable-slash-commands", "--output-format", "stream-json", "--sandbox", "--new-project", "--add-dir", $resolvedWorkDir
 )
 if ($OwnedMediaDir) { $agyArgs += @("--add-dir", $OwnedMediaDir) }
-# Agent Mode is pinned explicitly. "default" is selected through a wrapper-owned settings file kept
-# outside the workdir (agy has no --mode value for it); "accept-edits" uses --mode.
-if ($AgentMode -eq "accept-edits") {
+# Agent Mode is pinned explicitly. A wrapper-owned settings file kept outside the workdir is always
+# passed: it pins permissions.allow to empty so the user's allow list never applies (shell commands
+# are denied in every mode), and for "default" it also selects the mode (agy has no --mode value for
+# it). "accept-edits" additionally uses --mode.
+$settingsJson = '{"permissions":{"allow":[]}}'
+if ($AgentMode -ceq "accept-edits") {
     $agyArgs += @("--mode", "accept-edits")
 } else {
-    $OwnedSettingsFile = Join-Path $env:TEMP ("antigravity-settings-" + [guid]::NewGuid().ToString("N") + ".json")
-    try { [IO.File]::WriteAllText($OwnedSettingsFile, '{"agentMode":""}', (New-Object Text.UTF8Encoding($false))) }
-    catch { Fail 1 "Unable to write temporary settings file: $($_.Exception.Message)" }
-    $agyArgs += @("--settings", $OwnedSettingsFile)
+    $settingsJson = '{"agentMode":"","permissions":{"allow":[]}}'
 }
+$OwnedSettingsFile = Join-Path $env:TEMP ("antigravity-settings-" + [guid]::NewGuid().ToString("N") + ".json")
+try { [IO.File]::WriteAllText($OwnedSettingsFile, $settingsJson, (New-Object Text.UTF8Encoding($false))) }
+catch { Fail 1 "Unable to write temporary settings file: $($_.Exception.Message)" }
+$agyArgs += @("--settings", $OwnedSettingsFile)
 $killDeadlineSeconds = $Timeout + $KillGraceSeconds
 [Console]::Error.WriteLine("ANTIGRAVITY: workdir=$resolvedWorkDir timeout=${Timeout}s agent_mode=$AgentMode kill_deadline=${killDeadlineSeconds}s")
 if ($Model) { $agyArgs += @("--model", $Model); [Console]::Error.WriteLine("MODEL: $Model") }
