@@ -8,8 +8,16 @@ $env:FAKE_ARGS=Join-Path $Root args.txt; $env:FAKE_STDIN=Join-Path $Root stdin.t
 $env:ANTIGRAVITY_WRAPPER_CONFIG=Join-Path $Root "antigravity-wrapper.conf"
 $passed=0; $failed=0
 function Run([string[]]$Arguments) {
-    $o=& powershell -NoProfile -ExecutionPolicy Bypass -File $Wrapper @Arguments 2>&1
-    return @{Code=$LASTEXITCODE; Text=($o|Out-String)}
+    # The wrapper writes UTF-8; decode its output as UTF-8 regardless of the host's code page (issue #36).
+    $prevEncoding=[Console]::OutputEncoding
+    try {
+        [Console]::OutputEncoding=New-Object Text.UTF8Encoding($false)
+        $o=& powershell -NoProfile -ExecutionPolicy Bypass -File $Wrapper @Arguments 2>&1
+        $code=$LASTEXITCODE
+    } finally {
+        [Console]::OutputEncoding=$prevEncoding
+    }
+    return @{Code=$code; Text=($o|Out-String)}
 }
 function RunBytes([string[]]$Arguments) {
     $outFile = Join-Path $Root ("bytes_out_" + [guid]::NewGuid().ToString("N") + ".txt")
