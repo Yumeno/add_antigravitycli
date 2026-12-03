@@ -43,6 +43,7 @@ wrapper が `--settings` で渡す一時設定と、ユーザー設定(`~/.gemin
 - Default モードでは、write_file は本体・サブエージェント経由とも拒否される。
 - `search_web` は承認なしで実行される(許可リストとは別の扱い)。
 - 確かめたのはユーザー設定(`~/.gemini/antigravity-cli/settings.json`)だけ。`~/.gemini/config/` 配下の設定は、この環境では空で未確認。1.5.22 より前の版も未確認。
+- 一時設定で固定するのは `permissions.allow` だけ。ユーザー設定のほかの権限キー(Tool Permission の `proceed-in-sandbox` / `always-proceed`、Non-Workspace Access)を緩めている場合に、空の allow が優先されるかは未測定(この環境のユーザー設定にはどちらも無い)。
 
 将来、呼び出しごとに許可を足す仕組みを作る場合は、上の表の「一時設定 `allow: [X]`」の挙動を使える。その前に、`command(regex:...)` や `*` などの書き方が効くか、`~/.gemini/config/` 配下の設定との関係、対象とする版での挙動を確かめ、入力の検証を決める必要がある。
 
