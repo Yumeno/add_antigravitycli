@@ -8,8 +8,16 @@ $env:FAKE_ARGS=Join-Path $Root args.txt; $env:FAKE_STDIN=Join-Path $Root stdin.t
 $env:ANTIGRAVITY_WRAPPER_CONFIG=Join-Path $Root "antigravity-wrapper.conf"
 $passed=0; $failed=0
 function Run([string[]]$Arguments) {
-    $o=& powershell -NoProfile -ExecutionPolicy Bypass -File $Wrapper @Arguments 2>&1
-    return @{Code=$LASTEXITCODE; Text=($o|Out-String)}
+    # The wrapper writes UTF-8; decode its output as UTF-8 regardless of the host's code page (issue #36).
+    $prevEncoding=[Console]::OutputEncoding
+    try {
+        [Console]::OutputEncoding=New-Object Text.UTF8Encoding($false)
+        $o=& powershell -NoProfile -ExecutionPolicy Bypass -File $Wrapper @Arguments 2>&1
+        $code=$LASTEXITCODE
+    } finally {
+        [Console]::OutputEncoding=$prevEncoding
+    }
+    return @{Code=$code; Text=($o|Out-String)}
 }
 function RunBytes([string[]]$Arguments) {
     $outFile = Join-Path $Root ("bytes_out_" + [guid]::NewGuid().ToString("N") + ".txt")
@@ -223,6 +231,25 @@ try {
         if($r.Code-ne 0){throw $r.Text}
         if($r.Text.Length-lt 3000000){throw "response too short: $($r.Text.Length)"}
         if($r.Text-notmatch'日本語の行'){throw "missing Japanese line"}
+    }
+    Case "run_decodes_utf8_under_cp932_host" {
+        # Regression for issue #36: Run must decode wrapper output as UTF-8 even when the host code page is cp932.
+        $env:FAKE_MODE="success"
+        $jpFile=Join-Path $Root "jp_response.txt"
+        [IO.File]::WriteAllText($jpFile,"日本語の行`n",(New-Object Text.UTF8Encoding($false)))
+        $env:FAKE_RESPONSE_FILE=$jpFile
+        $hostEncoding=[Console]::OutputEncoding
+        try {
+            [Console]::OutputEncoding=[Text.Encoding]::GetEncoding(932)
+            $r=Run @("-Prompt","x")
+            $after=[Console]::OutputEncoding.CodePage
+        } finally {
+            [Console]::OutputEncoding=$hostEncoding
+            Remove-Item Env:FAKE_RESPONSE_FILE -ErrorAction SilentlyContinue
+        }
+        if($r.Code-ne 0){throw $r.Text}
+        if($r.Text-notmatch'日本語の行'){throw "missing Japanese line under cp932 host"}
+        if($after-ne 932){throw "Run did not restore the host encoding (got $after)"}
     }
     Case "crlf_and_trailing_newlines" {
         $env:FAKE_MODE="success"
