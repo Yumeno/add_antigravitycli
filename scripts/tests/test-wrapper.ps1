@@ -232,6 +232,25 @@ try {
         if($r.Text.Length-lt 3000000){throw "response too short: $($r.Text.Length)"}
         if($r.Text-notmatch'日本語の行'){throw "missing Japanese line"}
     }
+    Case "run_decodes_utf8_under_cp932_host" {
+        # Regression for issue #36: Run must decode wrapper output as UTF-8 even when the host code page is cp932.
+        $env:FAKE_MODE="success"
+        $jpFile=Join-Path $Root "jp_response.txt"
+        [IO.File]::WriteAllText($jpFile,"日本語の行`n",(New-Object Text.UTF8Encoding($false)))
+        $env:FAKE_RESPONSE_FILE=$jpFile
+        $hostEncoding=[Console]::OutputEncoding
+        try {
+            [Console]::OutputEncoding=[Text.Encoding]::GetEncoding(932)
+            $r=Run @("-Prompt","x")
+            $after=[Console]::OutputEncoding.CodePage
+        } finally {
+            [Console]::OutputEncoding=$hostEncoding
+            Remove-Item Env:FAKE_RESPONSE_FILE -ErrorAction SilentlyContinue
+        }
+        if($r.Code-ne 0){throw $r.Text}
+        if($r.Text-notmatch'日本語の行'){throw "missing Japanese line under cp932 host"}
+        if($after-ne 932){throw "Run did not restore the host encoding (got $after)"}
+    }
     Case "crlf_and_trailing_newlines" {
         $env:FAKE_MODE="success"
         $crlfFile=Join-Path $Root "crlf_response.txt"
