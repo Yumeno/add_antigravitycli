@@ -12,8 +12,8 @@ allowed-tools: Bash Read Grep Glob
 1. 対象は現在の作業ディレクトリのリポジトリ（ユーザーが作業中のプロジェクト）とし、それがGitリポジトリか確認する。委任のためにリポジトリを新規作成しない。
 2. `git status --short` がcleanでなければ停止する。stash、reset、checkoutを行わない（同一セッションの2回目以降は下記の継続委任を使う）。
 3. `HEAD`、ブランチ、statusを記録する。
-4. 変更範囲、禁止範囲、受け入れ条件、テストをUTF-8の一時仕様ファイルへ明記する。agentはシェルコマンド（テスト・ビルド・git）を実行できない前提で書く（agy 1.2.7 の非対話実行では自動拒否。安全制約テキストで禁止済み）。テストは自分が実行する。
-5. commit、push、PR、依存追加、破壊的操作を許可しない。dangerous flagや承認回避フラグは既定で禁止する。
+4. 変更範囲、禁止範囲、受け入れ条件、テストをUTF-8の一時仕様ファイルへ明記する。agentはシェルコマンド（テスト・ビルド・git）を実行できない前提で書く（非対話実行では自動拒否される。wrapperが `permissions.allow` を空に固定するため、ユーザーのagy設定(`~/.gemini/antigravity-cli/settings.json`)の allow に関係なく拒否される。安全制約テキストで禁止済み）。テストは自分が実行する。
+5. commit、push、PR、依存追加、破壊的操作を許可しない。承認回避フラグは使わない(wrapperにも無い)。
 6. この `SKILL.md` のディレクトリ（通常 `$CLAUDE_SKILL_DIR`）直下の `scripts/` を絶対パスへ解決し、同梱されたhelperを単独コマンドで呼ぶ。現在の作業ディレクトリや共通 `$HOME/scripts` を前提にしない。
 
 ```bash

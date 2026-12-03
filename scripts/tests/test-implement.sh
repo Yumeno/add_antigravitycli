@@ -28,7 +28,7 @@ case_agent_mode_accept_edits() {
     set +e; PATH="$SHIM:$PATH" bash "$IMPLEMENT" --spec-file "$SPEC" --repo "$ROOT" --timeout 5 >/dev/null 2>&1; code=$?; set -e
     [[ $code -eq 0 ]] || return 1
     [[ "$(grep -x -A1 -- '--mode' "$SHIM/argv" | tail -n 1)" == accept-edits ]] || return 1
-    ! grep -qx -- '--settings' "$SHIM/argv"
+    grep -qx -- '--settings' "$SHIM/argv"
 }
 case_dirty() {
     new_repo; printf dirty >>"$ROOT/file.txt"

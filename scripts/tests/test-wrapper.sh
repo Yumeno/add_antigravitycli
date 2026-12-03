@@ -53,10 +53,12 @@ t_empty() {
     set +e; out="$(PATH="$ROOT/bin:$PATH" bash "$WRAPPER" --prompt hi 2>/dev/null)"; code=$?; set -e
     [[ $code -eq 1 && "$out" == *'[ANTIGRAVITY_WRAPPER_ERROR]'* ]]
 }
-t_danger() {
+t_danger_rejected() {
+    # The wrapper has no approval-bypass flag: it fails like any unknown option, even with the old env opt-in.
     export FAKE_AGY_OUTPUT=ok
-    set +e; out="$(PATH="$ROOT/bin:$PATH" bash "$WRAPPER" --prompt hi --dangerously-skip-permissions 2>/dev/null)"; code=$?; set -e
-    [[ $code -eq 1 && "$out" == *'ANTIGRAVITY_ALLOW_DANGEROUS=1'* ]]
+    rm -f "$ROOT/argv"
+    set +e; out="$(ANTIGRAVITY_ALLOW_DANGEROUS=1 PATH="$ROOT/bin:$PATH" bash "$WRAPPER" --prompt hi --dangerously-skip-permissions 2>/dev/null)"; code=$?; set -e
+    [[ $code -eq 1 && "$out" == *'[ANTIGRAVITY_WRAPPER_ERROR]'*'Unknown option'* && ! -e "$ROOT/argv" ]]
 }
 t_invalid_media_cleanup() {
     mkdir -p "$ROOT/media-tmp"
@@ -422,26 +424,24 @@ t_agent_mode_default() {
     [[ $code -eq 0 ]] || return 1
     grep -qx -- '--settings' "$ROOT/argv" || return 1
     ! grep -qx -- '--mode' "$ROOT/argv" || return 1
-    [[ "$(cat "$ROOT/settings_copy_default")" == '{"agentMode":""}' ]] || return 1
+    [[ "$(cat "$ROOT/settings_copy_default")" == '{"agentMode":"","permissions":{"allow":[]}}' ]] || return 1
     local sp; sp="$(grep -x -A1 -- '--settings' "$ROOT/argv" | tail -n 1)"
     [[ "$sp" != "$ROOT/work"* ]] || return 1
     grep -qE 'ANTIGRAVITY: workdir=.* agent_mode=default' "$ROOT/am_err"
 }
 t_agent_mode_accept_edits() {
-    export FAKE_AGY_OUTPUT=ok
+    export FAKE_AGY_OUTPUT=ok FAKE_AGY_SETTINGS_COPY="$ROOT/settings_copy_accept"
+    rm -f "$ROOT/settings_copy_accept"
     local code
     set +e; PATH="$ROOT/bin:$PATH" bash "$WRAPPER" --prompt hi --workdir "$ROOT/work" --agent-mode accept-edits >/dev/null 2>"$ROOT/am_err"; code=$?; set -e
+    unset FAKE_AGY_SETTINGS_COPY
     [[ $code -eq 0 ]] || return 1
     [[ "$(grep -x -A1 -- '--mode' "$ROOT/argv" | tail -n 1)" == accept-edits ]] || return 1
-    ! grep -qx -- '--settings' "$ROOT/argv" || return 1
+    grep -qx -- '--settings' "$ROOT/argv" || return 1
+    [[ "$(cat "$ROOT/settings_copy_accept")" == '{"permissions":{"allow":[]}}' ]] || return 1
+    local sp; sp="$(grep -x -A1 -- '--settings' "$ROOT/argv" | tail -n 1)"
+    [[ "$sp" != "$ROOT/work"* ]] || return 1
     grep -qF 'agent_mode=accept-edits' "$ROOT/am_err"
-}
-t_agent_mode_dangerous() {
-    export FAKE_AGY_OUTPUT=ok
-    local code
-    set +e; PATH="$ROOT/bin:$PATH" ANTIGRAVITY_ALLOW_DANGEROUS=1 bash "$WRAPPER" --prompt hi --workdir "$ROOT/work" --dangerously-skip-permissions >/dev/null 2>/dev/null; code=$?; set -e
-    [[ $code -eq 0 ]] || return 1
-    grep -qx -- '--dangerously-skip-permissions' "$ROOT/argv" && grep -qx -- '--settings' "$ROOT/argv"
 }
 t_agent_mode_invalid() {
     export FAKE_AGY_OUTPUT=ok
@@ -470,6 +470,56 @@ t_agent_mode_cleanup() {
         [[ $code -eq 2 ]] || return 1
         [[ -z "$(find "$ROOT/stmp" -name 'antigravity_settings.*' -print -quit)" ]] || return 1
     fi
+    # accept-edits: each run must first prove agy saw a settings file (copied by fake-agy), then that it is gone.
+    export FAKE_AGY_OUTPUT=ok FAKE_AGY_SETTINGS_COPY="$ROOT/stmp_copy"
+    rm -f "$ROOT/stmp_copy"
+    set +e; TMPDIR="$ROOT/stmp" PATH="$ROOT/bin:$PATH" bash "$WRAPPER" --prompt hi --workdir "$ROOT/work" --agent-mode accept-edits >/dev/null 2>&1; code=$?; set -e
+    [[ $code -eq 0 && -s "$ROOT/stmp_copy" ]] || return 1
+    [[ -z "$(find "$ROOT/stmp" -name 'antigravity_settings.*' -print -quit)" ]] || return 1
+    export FAKE_AGY_OUTPUT=partial FAKE_AGY_EXIT=42
+    rm -f "$ROOT/stmp_copy"
+    set +e; TMPDIR="$ROOT/stmp" PATH="$ROOT/bin:$PATH" bash "$WRAPPER" --prompt hi --workdir "$ROOT/work" --agent-mode accept-edits >/dev/null 2>&1; code=$?; set -e
+    unset FAKE_AGY_EXIT
+    [[ $code -eq 42 && -s "$ROOT/stmp_copy" ]] || return 1
+    [[ -z "$(find "$ROOT/stmp" -name 'antigravity_settings.*' -print -quit)" ]] || return 1
+    if command -v timeout >/dev/null 2>&1; then
+        export FAKE_AGY_OUTPUT=late FAKE_AGY_SLEEP=3
+        rm -f "$ROOT/stmp_copy"
+        set +e; ANTIGRAVITY_WRAPPER_KILL_GRACE=1 TMPDIR="$ROOT/stmp" PATH="$ROOT/bin:$PATH" bash "$WRAPPER" --prompt hi --workdir "$ROOT/work" --agent-mode accept-edits --timeout 1 >/dev/null 2>&1; code=$?; set -e
+        unset FAKE_AGY_SLEEP
+        [[ $code -eq 2 && -s "$ROOT/stmp_copy" ]] || return 1
+        [[ -z "$(find "$ROOT/stmp" -name 'antigravity_settings.*' -print -quit)" ]] || return 1
+    fi
+    unset FAKE_AGY_SETTINGS_COPY
+}
+t_agent_mode_early_failure_cleanup() {
+    # Failure after the settings file is created but before agy starts: the result-file mktemp in the
+    # streaming path (forced via ANTIGRAVITY_WRAPPER_RESULT_DIR). A mktemp shim records that the settings
+    # file really was created first. Needs a stream-capable parser (python3/python/node).
+    local tool=''
+    for t in python3 python node; do
+        local flag='-c'; [[ "$t" == node ]] && flag='-e'
+        if command -v "$t" >/dev/null 2>&1 && "$t" "$flag" '1' >/dev/null 2>&1; then tool="$t"; break; fi
+    done
+    [[ -n "$tool" ]] || return 0
+    local mode real
+    real="$(command -v mktemp)"
+    rm -rf "$ROOT/stmp3" "$ROOT/shim"; mkdir -p "$ROOT/stmp3" "$ROOT/shim"
+    {
+        echo '#!/usr/bin/env bash'
+        echo "echo \"\$*\" >>'$ROOT/mktemp_log'"
+        echo "exec '$real' \"\$@\""
+    } >"$ROOT/shim/mktemp"
+    chmod +x "$ROOT/shim/mktemp"
+    export FAKE_AGY_OUTPUT=ok
+    for mode in default accept-edits; do
+        rm -f "$ROOT/mktemp_log" "$ROOT/argv"
+        set +e; out="$(ANTIGRAVITY_WRAPPER_RESULT_DIR="$ROOT/does-not-exist" TMPDIR="$ROOT/stmp3" PATH="$ROOT/shim:$ROOT/bin:$PATH" bash "$WRAPPER" --prompt hi --workdir "$ROOT/work" --agent-mode "$mode" 2>/dev/null)"; code=$?; set -e
+        [[ $code -eq 1 && "$out" == *'[ANTIGRAVITY_WRAPPER_ERROR]'*'result file'* ]] || return 1
+        grep -q 'antigravity_settings' "$ROOT/mktemp_log" || return 1
+        [[ ! -e "$ROOT/argv" ]] || return 1
+        [[ -z "$(find "$ROOT/stmp3" -name 'antigravity_settings.*' -print -quit)" ]] || return 1
+    done
 }
 t_agent_mode_no_file_without_agy() {
     rm -rf "$ROOT/stmp2"; mkdir -p "$ROOT/stmp2"
@@ -839,7 +889,7 @@ check expected_cli_arguments t_args
 check ordered_mixed_media_staging t_media
 check exit_code_and_sentinel t_exit
 check empty_output_sentinel t_empty
-check dangerous_requires_double_opt_in t_danger
+check dangerous_flag_rejected t_danger_rejected
 check invalid_media_cleanup t_invalid_media_cleanup
 check model_resolution t_model
 check parent_timeout t_timeout
@@ -872,9 +922,9 @@ check jq_fallback_buffered t_jq_fallback_buffered
 check response_file_cleanup t_response_file_cleanup
 check agent_mode_default t_agent_mode_default
 check agent_mode_accept_edits t_agent_mode_accept_edits
-check agent_mode_dangerous_path t_agent_mode_dangerous
 check agent_mode_invalid_rejected t_agent_mode_invalid
 check agent_mode_settings_cleanup t_agent_mode_cleanup
+check agent_mode_early_failure_cleanup t_agent_mode_early_failure_cleanup
 check agent_mode_no_file_without_agy t_agent_mode_no_file_without_agy
 check kill_deadline_default t_kill_deadline_default
 check kill_grace_env t_kill_grace_env
