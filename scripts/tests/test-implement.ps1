@@ -291,5 +291,281 @@ try {
     if($code-ne 3-or($o|Out-String)-notmatch'\[ANTIGRAVITY_VERIFY_VIOLATION\]'){throw "session_verify_failure_precedence: expected exit 3`n$($o|Out-String)"}
     Remove-Item $Session10,"$Session10.snapshot" -Force -ErrorAction SilentlyContinue
 
+    # --- opt-in command execution (issue #34): the key env var is set only around single calls and always restored ---
+    $oldAllowKey=$env:ANTIGRAVITY_ALLOW_DANGEROUS
+    $allowCopy=Join-Path $Root "settings_allow.json"
+    try {
+        $env:FAKE_MODE="success"; Remove-Item Env:FAKE_WRITE_FILE -ErrorAction SilentlyContinue
+        $allowFile=Join-Path $Root "allow.txt"
+        [IO.File]::WriteAllText($allowFile,(([string][char]0xFEFF)+"ls -la`r`n`r`n"+'echo "q" C:\tmp\x'+"`r`n"),(New-Object Text.UTF8Encoding($false)))
+        $tempBefore=@(Get-ChildItem -LiteralPath $env:TEMP -Filter "antigravity-allow-*" -Force -ErrorAction SilentlyContinue).Count
+        # without the key: each option is rejected by the wrapper, agy is never started, the tree stays clean
+        Remove-Item Env:ANTIGRAVITY_ALLOW_DANGEROUS -ErrorAction SilentlyContinue
+        foreach($opt in @(@("-DangerouslySkipPermissions"),@("-AllowCommand","git status"),@("-AllowCommandFile",$allowFile))){
+            Remove-Item -LiteralPath $env:FAKE_ARGS -ErrorAction SilentlyContinue
+            $o=& powershell -NoProfile -ExecutionPolicy Bypass -File $Script -SpecFile $Spec -Repo $Repo @opt 2>&1
+            if($LASTEXITCODE-ne 1-or($o|Out-String)-notmatch'ANTIGRAVITY_ALLOW_DANGEROUS=1'){throw "opt '$($opt -join ' ')' without key: $LASTEXITCODE`n$($o|Out-String)"}
+            if(Test-Path -LiteralPath $env:FAKE_ARGS){throw "agy was started without the key ($($opt -join ' '))"}
+        }
+        $env:ANTIGRAVITY_ALLOW_DANGEROUS="0"
+        $o=& powershell -NoProfile -ExecutionPolicy Bypass -File $Script -SpecFile $Spec -Repo $Repo -DangerouslySkipPermissions 2>&1
+        if($LASTEXITCODE-ne 1-or(Test-Path -LiteralPath $env:FAKE_ARGS)){throw "key=0 accepted`n$($o|Out-String)"}
+        if(@(Get-ChildItem -LiteralPath $env:TEMP -Filter "antigravity-allow-*" -Force -ErrorAction SilentlyContinue).Count-ne $tempBefore){throw "allow temp file leaked after rejection"}
+        # a validation error from the wrapper surfaces (and nothing runs)
+        $env:ANTIGRAVITY_ALLOW_DANGEROUS="1"
+        $o=& powershell -NoProfile -ExecutionPolicy Bypass -File $Script -SpecFile $Spec -Repo $Repo -AllowCommand "a*b" 2>&1
+        if($LASTEXITCODE-ne 1-or($o|Out-String)-notmatch'wildcards are not allowed'-or(Test-Path -LiteralPath $env:FAKE_ARGS)){throw "validation error not surfaced: $LASTEXITCODE`n$($o|Out-String)"}
+        # a rejected opt-in has no side effects: no snapshot, session file, lock or temporary file
+        $vtmp=Join-Path $Root "vtmp"; New-Item -ItemType Directory -Path $vtmp -Force|Out-Null
+        $vSession=Join-Path $Root "session_rejected.json"
+        $badFile=Join-Path $Root "allow_bad.txt"; [IO.File]::WriteAllText($badFile,"ok`na*b`n",(New-Object Text.UTF8Encoding($false)))
+        $nbspFile=Join-Path $Root "allow_nbsp.txt"; [IO.File]::WriteAllText($nbspFile,"a$([char]0xA0)`n",(New-Object Text.UTF8Encoding($false)))
+        $prevTemp=$env:TEMP
+        try {
+            $env:TEMP=$vtmp
+            foreach($case in @(@($null,"-AllowCommand","ok"),@("1","-AllowCommand","a*b"),@("1","-AllowCommandFile",$badFile),@("1","-AllowCommandFile",(Join-Path $Root "no_such.txt")),@($null,"-DangerouslySkipPermissions"),@("1","-AllowCommandFile",$nbspFile))){
+                $key=$case[0]; $optArgs=@($case[1..($case.Count-1)])
+                if($null -eq $key){Remove-Item Env:ANTIGRAVITY_ALLOW_DANGEROUS -ErrorAction SilentlyContinue}else{$env:ANTIGRAVITY_ALLOW_DANGEROUS=$key}
+                Remove-Item -LiteralPath $env:FAKE_ARGS -ErrorAction SilentlyContinue
+                $o=& powershell -NoProfile -ExecutionPolicy Bypass -File $Script -SpecFile $Spec -Repo $Repo -Session $vSession @optArgs 2>&1
+                if($LASTEXITCODE-ne 1){throw "not rejected ($($optArgs -join ' ')): $LASTEXITCODE`n$($o|Out-String)"}
+                if(Test-Path -LiteralPath $env:FAKE_ARGS){throw "agy started ($($optArgs -join ' '))"}
+                foreach($p in @($vSession,"$vSession.snapshot","$vSession.lock")){ if(Test-Path -LiteralPath $p){throw "side effect left behind: $p" } }
+                if(@(Get-ChildItem -LiteralPath $vtmp -Force).Count){throw "temporary files left behind ($($optArgs -join ' ')): $((Get-ChildItem -LiteralPath $vtmp -Force).Name -join ',')"}
+            }
+        } finally { $env:TEMP=$prevTemp }
+        $env:ANTIGRAVITY_ALLOW_DANGEROUS="1"
+        $o=& powershell -NoProfile -ExecutionPolicy Bypass -File $Script -SpecFile $Spec -Repo $Repo -DangerouslySkipPermissions -DangerouslySkipPermissions 2>&1
+        if($LASTEXITCODE-eq 0-or(Test-Path -LiteralPath $env:FAKE_ARGS)){throw "duplicate -DangerouslySkipPermissions accepted`n$($o|Out-String)"}
+        # the allow command list is read once: validation and the real run use the same temporary file, so
+        # swapping the original after the validation changes nothing (a stub wrapper swaps it before the real run)
+        $ctx=Join-Path $Root "ctx"; New-Item -ItemType Directory -Path $ctx -Force|Out-Null
+        $realDir=$PSScriptRoot; $srcDir=Split-Path $PSScriptRoot -Parent
+        foreach($n in @("antigravity-implement.ps1","antigravity-verify.ps1","antigravity-implement-safety.txt")){ Copy-Item -LiteralPath (Join-Path $srcDir $n) -Destination (Join-Path $ctx $n) -Force }
+        $origAllow=Join-Path $Root "allow_swap.txt"; $stubLog=Join-Path $Root "stub_calls.txt"
+        $stub=@"
+`$log = '$stubLog'
+[IO.File]::AppendAllText(`$log, ((`$args -join '|') + "`n"))
+if (`$args -notcontains '-ValidateExecOptInOnly') { [IO.File]::WriteAllText('$origAllow', "a*b`n") }
+& powershell -NoProfile -ExecutionPolicy Bypass -File '$(Join-Path $srcDir "antigravity-wrapper.ps1")' @args
+exit `$LASTEXITCODE
+"@
+        [IO.File]::WriteAllText((Join-Path $ctx "antigravity-wrapper.ps1"),$stub,(New-Object Text.UTF8Encoding($false)))
+        [IO.File]::WriteAllText($origAllow,"ls -la`n",(New-Object Text.UTF8Encoding($false)))
+        Remove-Item -LiteralPath $stubLog -ErrorAction SilentlyContinue
+        $env:ANTIGRAVITY_ALLOW_DANGEROUS="1"; $env:FAKE_SETTINGS_COPY=$allowCopy; Remove-Item -LiteralPath $allowCopy -ErrorAction SilentlyContinue
+        $tempBeforeOnce=@(Get-ChildItem -LiteralPath $env:TEMP -Filter "antigravity-allow-*" -Force -ErrorAction SilentlyContinue).Count
+        $o=& powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $ctx "antigravity-implement.ps1") -SpecFile $Spec -Repo $Repo -AllowCommandFile $origAllow 2>&1
+        if($LASTEXITCODE-ne 0){throw "read-once run failed: $LASTEXITCODE`n$($o|Out-String)"}
+        if([IO.File]::ReadAllText($allowCopy)-cne '{"permissions":{"allow":["command(ls -la)"]}}'){throw "settings mismatch: $([IO.File]::ReadAllText($allowCopy))"}
+        $calls=@(Get-Content -LiteralPath $stubLog -Encoding UTF8)
+        if($calls.Count-ne 2){throw "expected 2 wrapper calls, got $($calls.Count)"}
+        $paths=@($calls | ForEach-Object { if($_ -match '-AllowCommandFile\|([^|]+)'){$matches[1]}else{""} } | Select-Object -Unique)
+        if($paths.Count-ne 1-or-not $paths[0]-or$paths[0]-eq$origAllow){throw "validation and run must share one private file: $($paths -join ',')"}
+        if(@(Get-ChildItem -LiteralPath $env:TEMP -Filter "antigravity-allow-*" -Force -ErrorAction SilentlyContinue).Count-ne $tempBeforeOnce){throw "private allow file left behind"}
+        Remove-Item Env:FAKE_SETTINGS_COPY -ErrorAction SilentlyContinue
+        # a file that is not valid UTF-8 is rejected (nothing runs, nothing is left behind)
+        $badUtf=Join-Path $Root "allow_badutf8.txt"; [IO.File]::WriteAllBytes($badUtf,[byte[]]@(0x6C,0x73,0x0A,0xC3,0x0A))
+        Remove-Item -LiteralPath $env:FAKE_ARGS -ErrorAction SilentlyContinue
+        $o=& powershell -NoProfile -ExecutionPolicy Bypass -File $Script -SpecFile $Spec -Repo $Repo -AllowCommandFile $badUtf 2>&1
+        if($LASTEXITCODE-ne 1-or($o|Out-String)-notmatch'not valid UTF-8'-or(Test-Path -LiteralPath $env:FAKE_ARGS)){throw "invalid UTF-8 accepted: $LASTEXITCODE`n$($o|Out-String)"}
+        if(@(Get-ChildItem -LiteralPath $env:TEMP -Filter "antigravity-allow-*" -Force -ErrorAction SilentlyContinue).Count-ne $tempBeforeOnce){throw "private allow file left behind after rejection"}
+        # default path: prompt is exactly safety + separator + spec, no flag
+        Remove-Item Env:ANTIGRAVITY_ALLOW_DANGEROUS -ErrorAction SilentlyContinue
+        $o=& powershell -NoProfile -ExecutionPolicy Bypass -File $Script -SpecFile $Spec -Repo $Repo 2>&1
+        if($LASTEXITCODE-ne 0){throw "default run failed`n$($o|Out-String)"}
+        if((Get-Content $env:FAKE_ARGS -Encoding UTF8)-contains"--dangerously-skip-permissions"){throw "flag present by default"}
+        $stdin=Get-Content $env:FAKE_STDIN -Raw -Encoding UTF8
+        if($stdin-match'実行許可の追記'){throw "default prompt carries the opt-in addendum"}
+        $safetyText=Get-Content -LiteralPath (Join-Path (Split-Path $PSScriptRoot -Parent) "antigravity-implement-safety.txt") -Raw -Encoding UTF8
+        $specText=Get-Content -LiteralPath $Spec -Raw -Encoding UTF8
+        if($stdin-cne "## Request`n`n$safetyText`n`n---`n`n$specText"){throw "default prompt changed: $stdin"}
+        # with the key: options reach the wrapper, settings carry the commands, prompt lists them
+        $env:ANTIGRAVITY_ALLOW_DANGEROUS="1"; $env:FAKE_SETTINGS_COPY=$allowCopy
+        Remove-Item -LiteralPath $allowCopy -ErrorAction SilentlyContinue
+        $o=& powershell -NoProfile -ExecutionPolicy Bypass -File $Script -SpecFile $Spec -Repo $Repo -AllowCommand "git status" -AllowCommandFile $allowFile 2>&1
+        if($LASTEXITCODE-ne 0){throw "allow run failed: $LASTEXITCODE`n$($o|Out-String)"}
+        if((Get-Content $env:FAKE_ARGS -Encoding UTF8)-contains"--dangerously-skip-permissions"){throw "flag present without -DangerouslySkipPermissions"}
+        $want='{"permissions":{"allow":["command(git status)","command(ls -la)","command(echo \"q\" C:\\tmp\\x)"]}}'
+        $got=[IO.File]::ReadAllText($allowCopy)
+        if($got-cne $want){throw "settings mismatch: $got"}
+        $stdin=Get-Content $env:FAKE_STDIN -Raw -Encoding UTF8
+        foreach($needle in @('実行許可の追記',"`n- git status`n","`n- ls -la`n",("`n- "+'echo "q" C:\tmp\x'+"`n"),'依存追加','シェルコマンド（テスト、ビルド、git、ファイルの複製・変換を含む）を実行しない')){
+            if(-not $stdin.Contains($needle)){throw "prompt missing '$needle': $stdin"}
+        }
+        if($stdin.Contains('承認なしで')){throw "non-dangerous prompt mentions skipping approval"}
+        if(@(Get-ChildItem -LiteralPath $env:TEMP -Filter "antigravity-allow-*" -Force -ErrorAction SilentlyContinue).Count-ne $tempBefore){throw "allow temp file leaked after run"}
+        # dangerous
+        $o=& powershell -NoProfile -ExecutionPolicy Bypass -File $Script -SpecFile $Spec -Repo $Repo -DangerouslySkipPermissions 2>&1
+        if($LASTEXITCODE-ne 0){throw "dangerous run failed: $LASTEXITCODE`n$($o|Out-String)"}
+        if((Get-Content $env:FAKE_ARGS -Encoding UTF8)-notcontains"--dangerously-skip-permissions"){throw "flag missing from agy argv"}
+        $stdin=Get-Content $env:FAKE_STDIN -Raw -Encoding UTF8
+        foreach($needle in @('実行許可の追記','シェルコマンドの実行が承認なしで許可されている','依存追加')){
+            if(-not $stdin.Contains($needle)){throw "dangerous prompt missing '$needle'"}
+        }
+    } finally {
+        Remove-Item Env:FAKE_SETTINGS_COPY -ErrorAction SilentlyContinue
+        if($null -eq $oldAllowKey){Remove-Item Env:ANTIGRAVITY_ALLOW_DANGEROUS -ErrorAction SilentlyContinue}else{$env:ANTIGRAVITY_ALLOW_DANGEROUS=$oldAllowKey}
+    }
+
+    # --- Git execution guard: a change to .git/config or .git/hooks/* made by agy stops the helper with exit 6 and
+    # [ANTIGRAVITY_GIT_CONFIG_CHANGED] before ANY git command runs. A git.cmd shim in front of PATH logs every git
+    # call made once the trigger file holds the fake agy's marker text.
+    Remove-Item Env:ANTIGRAVITY_ALLOW_DANGEROUS -ErrorAction SilentlyContinue
+    $env:FAKE_MODE="success"
+    $realGit=(Get-Command git.exe).Source
+    $gshim=Join-Path $Root "gitshim"; New-Item -ItemType Directory -Path $gshim -Force|Out-Null
+    $gitLog=Join-Path $Root "git_after_agy.log"
+    [IO.File]::WriteAllText((Join-Path $gshim "git.cmd"),("@echo off`r`nif exist `"%GIT_SHIM_TRIGGER%`" findstr /c:`"%GIT_SHIM_PATTERN%`" `"%GIT_SHIM_TRIGGER%`" >nul 2>&1 && echo %* >> `"%GIT_LOG%`"`r`n`"$realGit`" %*`r`n"),(New-Object Text.ASCIIEncoding))
+    function New-GuardRepo {
+        $p=Join-Path $Root ("grepo"+[guid]::NewGuid().ToString("N").Substring(0,8)); New-Item -ItemType Directory -Path $p -Force|Out-Null
+        & git -C $p init -q; & git -C $p config user.email test@example.invalid; & git -C $p config user.name Test
+        Set-Content (Join-Path $p base.txt) base; & git -C $p add base.txt; & git -C $p commit -qm base
+        return $p
+    }
+    function GuardRun([string]$GRepo,[string]$Target,[string[]]$Extra=@(),[hashtable]$Opt=@{}) {
+        Remove-Item -LiteralPath $gitLog,$env:FAKE_ARGS -ErrorAction SilentlyContinue
+        $savedPath=$env:PATH
+        try {
+            $marker=$Target; if($Opt.Marker){$marker=$Opt.Marker}
+            $env:FAKE_WRITE_FILE=Join-Path $GRepo $marker; $env:GIT_SHIM_TRIGGER=$env:FAKE_WRITE_FILE; $env:GIT_SHIM_PATTERN=$(if($Opt.Pattern){$Opt.Pattern}else{"fake change"})
+            if($Opt.Content){$env:FAKE_WRITE_CONTENT=$Opt.Content}
+            if($Opt.Mkdir){$env:FAKE_MKDIR=Join-Path $GRepo $Opt.Mkdir}
+            if($Opt.Rmdir){$env:FAKE_RMDIR=Join-Path $GRepo $Opt.Rmdir}
+            if($Opt.Link){$env:FAKE_LINK=(Join-Path $GRepo $Opt.Link[0])+"|"+$Opt.Link[1]; if($Opt.LinkType){$env:FAKE_LINK_TYPE=$Opt.LinkType}} $env:GIT_LOG=$gitLog; $env:PATH="$gshim;$savedPath"
+            $o=& powershell -NoProfile -ExecutionPolicy Bypass -File $Script -SpecFile $Spec -Repo $GRepo @Extra 2>&1
+            $code=$LASTEXITCODE
+        } finally {
+            $env:PATH=$savedPath; Remove-Item Env:FAKE_WRITE_FILE,Env:GIT_SHIM_TRIGGER,Env:GIT_SHIM_PATTERN,Env:FAKE_WRITE_CONTENT,Env:FAKE_LINK,Env:FAKE_LINK_TYPE,Env:FAKE_MKDIR,Env:FAKE_RMDIR,Env:GIT_LOG -ErrorAction SilentlyContinue
+        }
+        return @{Code=$code; Text=($o|Out-String)}
+    }
+    function AssertGuardStop($r,[string]$What,[string]$Pattern) {
+        if($r.Code-ne 6){throw "$What : expected exit 6, got $($r.Code)`n$($r.Text)"}
+        if(-not (Test-Path -LiteralPath $env:FAKE_ARGS)){throw "$What : agy did not run"}
+        if(($r.Text -replace '\s+','')-notmatch'\[ANTIGRAVITY_GIT_CONFIG_CHANGED\]'){throw "$What : sentinel missing`n$($r.Text)"}
+        if(($r.Text -replace '\s+','')-notmatch $Pattern){throw "$What : changed file not reported ($Pattern)`n$($r.Text)"}
+        if($r.Text-match'### git status'){throw "$What : verification ran"}
+        if((Test-Path -LiteralPath $gitLog) -and (Get-Content -LiteralPath $gitLog -Raw).Trim()){throw "$What : git was run after agy: $(Get-Content -LiteralPath $gitLog -Raw)"}
+    }
+    $gr=New-GuardRepo
+    AssertGuardStop (GuardRun $gr ".git\config" @() @{Content="[user]`n name = Y"; Pattern="name = Y"}) "config changed" 'gitguard:modified:.*\.git\\config'
+    $gr=New-GuardRepo
+    AssertGuardStop (GuardRun $gr ".git\hooks\post-checkout") "hook added" 'gitguard:added:.*post-checkout'
+    $gr=New-GuardRepo; [IO.File]::WriteAllText((Join-Path $gr ".git\hooks\pre-commit"),"original`n")
+    AssertGuardStop (GuardRun $gr ".git\hooks\pre-commit") "hook modified" 'gitguard:modified:.*pre-commit'
+    # session continuation: same check each round; the session file is not updated and the lock is released
+    $gr=New-GuardRepo; $gSession=Join-Path $Root "session_guard.json"
+    Remove-Item $gSession,"$gSession.snapshot","$gSession.lock" -Force -ErrorAction SilentlyContinue
+    $o=& powershell -NoProfile -ExecutionPolicy Bypass -File $Script -SpecFile $Spec -Repo $gr -Session $gSession 2>&1
+    if($LASTEXITCODE-ne 0){throw "guard session round 1 failed`n$($o|Out-String)"}
+    $r=GuardRun $gr ".git\hooks\post-commit" @("-Session",$gSession)
+    AssertGuardStop $r "session round" 'gitguard:added:.*post-commit'
+    if((Get-Content -LiteralPath $gSession -Raw)-notmatch'"round":\s*1\b'){throw "session file was updated"}
+    if(Test-Path -LiteralPath "$gSession.lock"){throw "session lock left behind"}
+    if($r.Text-match'ANTIGRAVITY_SESSION\] round'){throw "session update reported"}
+    Remove-Item $gSession,"$gSession.snapshot" -Force -ErrorAction SilentlyContinue
+    # --- links under .git/hooks are recorded as links (never followed), and a failure to record stops the helper
+    $canLink=$true
+    try { $probe=Join-Path $Root "lnk_probe"; New-Item -ItemType SymbolicLink -Path $probe -Target $Root -ErrorAction Stop|Out-Null; [IO.Directory]::Delete($probe) } catch { $canLink=$false; Write-Host "SKIP symbolic link guard tests: cannot create symbolic links here ($($_.Exception.Message))" }
+    $marker=".git\guard_marker"
+    if($canLink){
+        $gr=New-GuardRepo
+        AssertGuardStop (GuardRun $gr $marker @() @{Link=@(".git\hooks\post-merge",(Join-Path $gr "nowhere")); Marker=$marker}) "symlink hook added" 'gitguard:added:.*post-merge'
+        $gr=New-GuardRepo; New-Item -ItemType SymbolicLink -Path (Join-Path $gr ".git\hooks\pre-push") -Target (Join-Path $gr "target_a")|Out-Null
+        AssertGuardStop (GuardRun $gr $marker @() @{Link=@(".git\hooks\pre-push",(Join-Path $gr "target_b")); Marker=$marker}) "symlink retarget" 'gitguard:modified:.*pre-push'
+        $gr=New-GuardRepo
+        AssertGuardStop (GuardRun $gr $marker @() @{Link=@(".git\hooks\linkdir",$gr); Marker=$marker}) "directory symlink added" 'gitguard:added:.*linkdir'
+        # unchanged links (a link to the repository itself must not be descended into) pass as before
+        $gr=New-GuardRepo; New-Item -ItemType SymbolicLink -Path (Join-Path $gr ".git\hooks\linkdir") -Target $gr|Out-Null
+        $o=& powershell -NoProfile -ExecutionPolicy Bypass -File $Script -SpecFile $Spec -Repo $gr 2>&1
+        if($LASTEXITCODE-ne 0-or($o|Out-String)-match'ANTIGRAVITY_GIT_'){throw "unchanged links run failed: $LASTEXITCODE`n$($o|Out-String)"}
+    }
+    # junctions (reparse points that need no privilege) are links too: recorded by target, never descended into
+    $gr=New-GuardRepo
+    AssertGuardStop (GuardRun $gr $marker @() @{Link=@(".git\hooks\junc",$gr); LinkType="Junction"; Marker=$marker}) "junction added" 'gitguard:added:.*junc'
+    $gr=New-GuardRepo; $jt=Join-Path $gr "jt_a"; New-Item -ItemType Directory -Path $jt|Out-Null
+    New-Item -ItemType Junction -Path (Join-Path $gr ".git\hooks\junc") -Target $jt|Out-Null
+    $jt2=Join-Path $gr "jt_b"; New-Item -ItemType Directory -Path $jt2|Out-Null
+    AssertGuardStop (GuardRun $gr $marker @() @{Link=@(".git\hooks\junc",$jt2); LinkType="Junction"; Marker=$marker}) "junction retarget" 'gitguard:modified:.*junc'
+    $gr=New-GuardRepo; New-Item -ItemType Junction -Path (Join-Path $gr ".git\hooks\junc") -Target $gr|Out-Null
+    $o=& powershell -NoProfile -ExecutionPolicy Bypass -File $Script -SpecFile $Spec -Repo $gr 2>&1
+    if($LASTEXITCODE-ne 0-or($o|Out-String)-match'ANTIGRAVITY_GIT_'){throw "unchanged junction run failed: $LASTEXITCODE`n$($o|Out-String)"}
+    # --- the hooks directory itself: empty/created/deleted, and as a link (one entry, never looked into)
+    function Clear-GuardHooks($R) { [IO.Directory]::Delete((Join-Path $R ".git\hooks"), $true) }
+    function AssertPlainRun($R,[string]$What) {
+        $o=& powershell -NoProfile -ExecutionPolicy Bypass -File $Script -SpecFile $Spec -Repo $R 2>&1
+        if($LASTEXITCODE-ne 0-or($o|Out-String)-match'ANTIGRAVITY_GIT_'){throw "$What : run failed: $LASTEXITCODE`n$($o|Out-String)"}
+    }
+    $gr=New-GuardRepo; Clear-GuardHooks $gr; New-Item -ItemType Directory -Path (Join-Path $gr ".git\hooks")|Out-Null
+    AssertPlainRun $gr "empty hooks"
+    $gr=New-GuardRepo; Clear-GuardHooks $gr
+    AssertGuardStop (GuardRun $gr $marker @() @{Marker=$marker; Mkdir=".git\hooks"}) "hooks created" 'gitguard:added:.*\.git.hooks'
+    $gr=New-GuardRepo; Clear-GuardHooks $gr; New-Item -ItemType Directory -Path (Join-Path $gr ".git\hooks")|Out-Null
+    AssertGuardStop (GuardRun $gr $marker @() @{Marker=$marker; Rmdir=".git\hooks"}) "hooks deleted" 'gitguard:removed:.*\.git.hooks'
+    $ha=Join-Path $Root "hooks_real_a"; $hb=Join-Path $Root "hooks_real_b"
+    New-Item -ItemType Directory -Path $ha,$hb -Force|Out-Null; [IO.File]::WriteAllText((Join-Path $ha "pre-commit"),"x`n")
+    $gr=New-GuardRepo; Clear-GuardHooks $gr; New-Item -ItemType Junction -Path (Join-Path $gr ".git\hooks") -Target $ha|Out-Null
+    AssertPlainRun $gr "hooks junction to a directory"
+    AssertGuardStop (GuardRun $gr $marker @() @{Link=@(".git\hooks",$hb); LinkType="Junction"; Marker=$marker}) "hooks junction retarget" 'gitguard:modified:.*\.git.hooks'
+    if(-not (Test-Path -LiteralPath (Join-Path $ha "pre-commit"))){throw "the junction target was damaged"}
+    if($canLink){
+        $hfa=Join-Path $Root "hooks_file_a"; $hfb=Join-Path $Root "hooks_file_b"
+        [IO.File]::WriteAllText($hfa,"a`n"); [IO.File]::WriteAllText($hfb,"b`n")
+        $gr=New-GuardRepo; Clear-GuardHooks $gr; New-Item -ItemType SymbolicLink -Path (Join-Path $gr ".git\hooks") -Target $hfa|Out-Null
+        AssertPlainRun $gr "hooks symlink to a file"
+        AssertGuardStop (GuardRun $gr $marker @() @{Link=@(".git\hooks",$hfb); Marker=$marker}) "hooks file symlink retarget" 'gitguard:modified:.*\.git.hooks'
+    } else { Write-Host "SKIP hooks -> file link test: cannot create symbolic links here" }
+    # commondir replaced
+    $gr=New-GuardRepo; [IO.File]::WriteAllText((Join-Path $gr ".git\commondir"),".`n")
+    AssertGuardStop (GuardRun $gr ".git\commondir" @() @{Content="./"; Pattern="./"}) "commondir replaced" 'gitguard:modified:.*commondir'
+    # failure to record BEFORE agy: a file that cannot be opened (config.worktree, exclusively locked) stops with exit 7, agy never starts
+    $gr=New-GuardRepo; $lockedHook=Join-Path $gr ".git\config.worktree"; [IO.File]::WriteAllText($lockedHook,"original`n")
+    $lock=[IO.File]::Open($lockedHook,[IO.FileMode]::Open,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None)
+    try { $r=GuardRun $gr $marker } finally { $lock.Dispose() }
+    if($r.Code-ne 7){throw "record failure: expected exit 7, got $($r.Code)`n$($r.Text)"}
+    if(Test-Path -LiteralPath $env:FAKE_ARGS){throw "record failure: agy was started"}
+    if(($r.Text -replace '\s+','')-notmatch'\[ANTIGRAVITY_GIT_GUARD_FAILED\]'){throw "record failure: sentinel missing`n$($r.Text)"}
+    if((Test-Path -LiteralPath $gitLog) -and (Get-Content -LiteralPath $gitLog -Raw).Trim()){throw "record failure: git was run"}
+    # failure to compare AFTER agy (agy leaves a commondir pointing nowhere): treated as a change, exit 6
+    $gr=New-GuardRepo
+    $r=GuardRun $gr ".git\commondir"
+    AssertGuardStop $r "unverifiable after agy" 'unverifiable:'
+    # --- include.path / includeIf.<condition>.path targets are recorded too (parsed without git, conditions never evaluated)
+    $utf8=New-Object Text.UTF8Encoding($false)
+    function Set-GuardGitFile($R,[string]$Name,[string[]]$Lines) { [IO.File]::WriteAllText((Join-Path $R (".git\"+$Name)),(($Lines -join "`n")+"`n"),$utf8) }
+    function Add-GuardConfigLines($R,[string[]]$Lines) { [IO.File]::AppendAllText((Join-Path $R ".git\config"),(($Lines -join "`n")+"`n"),$utf8) }
+    $newCfg=@{Content="[user]`n name = Y"; Pattern="name = Y"}
+    $gr=New-GuardRepo; Set-GuardGitFile $gr "extra.cfg" @("[user]"," name = X"); Add-GuardConfigLines $gr @("[include]"," path = extra.cfg")
+    AssertPlainRun $gr "include unchanged"
+    $gr=New-GuardRepo; Set-GuardGitFile $gr "extra.cfg" @("[user]"," name = X"); Add-GuardConfigLines $gr @("[include]"," path = extra.cfg")
+    AssertGuardStop (GuardRun $gr ".git\extra.cfg" @() $newCfg) "include target changed" 'gitguard:modified:.*extra\.cfg'
+    $gr=New-GuardRepo; Set-GuardGitFile $gr "extra.cfg" @("[user]"," name = X"); Add-GuardConfigLines $gr @('[includeIf "gitdir:/nowhere/"]'," path = extra.cfg")
+    AssertGuardStop (GuardRun $gr ".git\extra.cfg" @() $newCfg) "includeIf target changed" 'gitguard:modified:.*extra\.cfg'
+    $gr=New-GuardRepo; Add-GuardConfigLines $gr @("[include]"," path = later.cfg")
+    AssertPlainRun $gr "missing include target"
+    AssertGuardStop (GuardRun $gr ".git\later.cfg" @() $newCfg) "missing include target created" 'gitguard:modified:.*later\.cfg'
+    $gr=New-GuardRepo; Set-GuardGitFile $gr "extra.cfg" @("[include]"," path = deep.cfg"); Set-GuardGitFile $gr "deep.cfg" @("[user]"," name = X"); Add-GuardConfigLines $gr @("[include]"," path = extra.cfg")
+    AssertPlainRun $gr "nested include"
+    AssertGuardStop (GuardRun $gr ".git\deep.cfg" @() $newCfg) "nested include target changed" 'gitguard:modified:.*deep\.cfg'
+    # record failures (the condition is false, so git never loads these files, but the guard follows them): exit 7, agy not started
+    function AssertRecordFailure($r,[string]$What,[string]$Pattern) {
+        if($r.Code-ne 7){throw "$What : expected exit 7, got $($r.Code)`n$($r.Text)"}
+        if(Test-Path -LiteralPath $env:FAKE_ARGS){throw "$What : agy was started"}
+        if(($r.Text -replace '\s+','')-notmatch '\[ANTIGRAVITY_GIT_GUARD_FAILED\]'){throw "$What : sentinel missing`n$($r.Text)"}
+        if(($r.Text -replace '\s+','')-notmatch $Pattern){throw "$What : reason missing ($Pattern)`n$($r.Text)"}
+        if((Test-Path -LiteralPath $gitLog) -and (Get-Content -LiteralPath $gitLog -Raw).Trim()){throw "$What : git was run after the failure"}
+    }
+    $gr=New-GuardRepo; Add-GuardConfigLines $gr @('[includeIf "gitdir:/nowhere/"]'," path = cyc.cfg"); Set-GuardGitFile $gr "cyc.cfg" @("[include]"," path = cyc.cfg")
+    AssertRecordFailure (GuardRun $gr $marker) "include cycle" 'cycle'
+    $gr=New-GuardRepo; Add-GuardConfigLines $gr @('[includeIf "gitdir:/nowhere/"]'," path = bad.cfg"); Set-GuardGitFile $gr "bad.cfg" @("[include"," path = x")
+    AssertRecordFailure (GuardRun $gr $marker) "unparsable include target" 'cannotparse'
+    $gr=New-GuardRepo; Add-GuardConfigLines $gr @('[includeIf "gitdir:/nowhere/"]'," path = %(prefix)/etc/x.cfg")
+    AssertRecordFailure (GuardRun $gr $marker) "%(prefix) include" 'cannotresolve'
+    # nothing changed: the normal path (exit 0, verification output) is unchanged
+    $gr=New-GuardRepo
+    $o=& powershell -NoProfile -ExecutionPolicy Bypass -File $Script -SpecFile $Spec -Repo $gr 2>&1
+    if($LASTEXITCODE-ne 0-or($o|Out-String)-match'ANTIGRAVITY_GIT_CONFIG_CHANGED'){throw "unchanged run failed: $LASTEXITCODE`n$($o|Out-String)"}
+
     Write-Host "test-implement.ps1: OK"
 } finally {$env:PATH=$oldPath;Remove-Item Env:ANTIGRAVITY_WRAPPER_CONFIG -ErrorAction SilentlyContinue;Remove-Item -LiteralPath $Root -Recurse -Force -ErrorAction SilentlyContinue}

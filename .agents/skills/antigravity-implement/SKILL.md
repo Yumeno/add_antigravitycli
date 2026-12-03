@@ -12,8 +12,8 @@ description: Antigravity CLIを実装担当として明示的に起動し、必�
 1. 対象は現在の作業ディレクトリのリポジトリ（ユーザーが作業中のプロジェクト）とし、それがGitリポジトリであることを確認する。委任のためにリポジトリを新規作成しない。
 2. `git status --short` でclean treeを確認する。既存変更があれば停止し、勝手にstash、破棄、上書きしない（同一セッションの2回目以降は後述の継続委任を使う）。
 3. 現在の `HEAD`、ブランチ、statusを記録する。
-4. タスク、変更可能範囲、変更禁止範囲、受け入れ条件、実行すべきテストをUTF-8の一時仕様ファイルへ具体的に記述する。agentはシェルコマンド（テスト・ビルド・git）を実行できない前提で書く（非対話実行では権限が自動拒否される。wrapperが `permissions.allow` を空に固定するため、ユーザーのagy設定(`~/.gemini/antigravity-cli/settings.json`)の allow に関係なく拒否される。安全制約テキストで禁止済み）。テストは呼び出し元が実行する。
-5. コミット、push、PR作成、Antigravity CLI 経由の委任以外の外部送信、依存追加、破壊的操作を許可しない(必要なら個別にユーザー承認を得る)。承認回避フラグは使わない(wrapperにも無い)。
+4. タスク、変更可能範囲、変更禁止範囲、受け入れ条件、実行すべきテストをUTF-8の一時仕様ファイルへ具体的に記述する。既定ではagentはシェルコマンド（テスト・ビルド・git）を実行できない前提で書く（非対話実行では権限が自動拒否される。wrapperが `permissions.allow` を空に固定するため、ユーザーのagy設定(`~/.gemini/antigravity-cli/settings.json`)の allow に関係なく拒否される。安全制約テキストで禁止済み）。テストは呼び出し元が実行する。ユーザーがその依頼で明示的に指示したときだけ、下記の「コマンド実行のopt-in」でagentにコマンドを許可できる。
+5. コミット、push、PR作成、Antigravity CLI 経由の委任以外の外部送信、依存追加、破壊的操作を許可しない(必要なら個別にユーザー承認を得る)。承認回避フラグ（`-DangerouslySkipPermissions` / `--dangerously-skip-permissions`）は既定では使わない。ユーザーがその依頼で明示的に指示したときだけ、下記のopt-inとして使える。
 
 ## 実行
 
@@ -31,11 +31,28 @@ bash "<解決したscripts>/antigravity-implement.sh" --spec-file "/absolute/spe
 
 bashでは`--attachment`を必要な数だけ順序どおり反復する。
 
-wrapperはAntigravity CLIのboolean `--sandbox` を常に有効化する。sandboxへmode値を渡そうとしない。wrapperはAgent Modeを固定する。このスキルは helper 経由で `accept-edits`(ワークスペース内の読み書きのみ)を指定する。`-AgentMode` / `--agent-mode` は `default` と `accept-edits` のみ許可。ワークスペース外のファイルアクセスはagyの権限判定で拒否されるが、OSの一時ディレクトリ(`%TEMP%` 等)はagy側の扱いにより対象外。権限拡大や対話承認の自動化を行わない。
+wrapperはAntigravity CLIのboolean `--sandbox` を常に有効化する。sandboxへmode値を渡そうとしない。wrapperはAgent Modeを固定する。このスキルは helper 経由で `accept-edits`(既定ではワークスペース内の読み書きのみ。下記のopt-inを使ったときはコマンドの実行も加わり、`-DangerouslySkipPermissions` ではほかの承認も外れ得る)を指定する。`-AgentMode` / `--agent-mode` は `default` と `accept-edits` のみ許可。既定では、ワークスペース外のファイルアクセスはagyの権限判定で拒否されるが、OSの一時ディレクトリ(`%TEMP%` 等)はagy側の扱いにより対象外。下記のopt-in以外で、権限拡大や対話承認の自動化を行わない。
+
+## コマンド実行のopt-in(既定では使わない)
+
+- 使う条件: ユーザーがその依頼で、agentにコマンドを実行させることを明示的に指示したときだけ使う。「テストが通るまで直させて」のような依頼だけでは使わない(既定どおり、自分がテストを回して継続委任する)。自分の判断で足さない。許可すべきコマンドが分からないときは、`-DangerouslySkipPermissions` に切り替えず、ユーザーに確認する。
+- オプション(各1回まで。`--attachment` と違い反復しない。併用は可):
+  - `-AllowCommand "<1件>"`(bashは `--allow-command`): そのコマンドを許可する。照合はコマンド全体の完全一致を想定している。ただし、引数を足したものや `;`・`&&` でつないだものが拒否されるかは、未検証。
+  - `-AllowCommandFile <path>`(bashは `--allow-command-file`): 複数のとき。UTF-8で1行1コマンド。リポジトリの外に作り、実行後に削除する。ps1版では、引用符を含むコマンドもこちらで渡す。
+  - `-DangerouslySkipPermissions`(bashは `--dangerously-skip-permissions`): agyの承認をすべて外す。コマンド以外(ファイル操作やほかのツール)の承認も外れ得る。ユーザーがこれを明示したときだけ使う。
+  - 拒否される入力: 空文字、制御文字・不可視の書式文字、前後の空白、`*`、`regex:` で始まるもの(大文字小文字を区別しない)。1件はUTF-8で1000バイトまで。件数は `-AllowCommand` と `-AllowCommandFile` を合わせて10件まで。
+- 環境変数の鍵: 呼び出しのたびに、コマンドの前に `ANTIGRAVITY_ALLOW_DANGEROUS=1` を付ける。常時設定しない。
+  - bashから(優先。単独コマンドのまま渡せる): `ANTIGRAVITY_ALLOW_DANGEROUS=1 bash "<解決したscripts>/antigravity-implement.sh" ...` / `ANTIGRAVITY_ALLOW_DANGEROUS=1 powershell -ExecutionPolicy Bypass -NoProfile -File "<解決したscripts>/antigravity-implement.ps1" ...`
+  - PowerShellから: `try { $env:ANTIGRAVITY_ALLOW_DANGEROUS='1'; powershell -ExecutionPolicy Bypass -NoProfile -File "<解決したscripts>/antigravity-implement.ps1" ... } finally { Remove-Item Env:ANTIGRAVITY_ALLOW_DANGEROUS -ErrorAction SilentlyContinue }`
+- 仕様ファイルには、許可したコマンドを何のために実行させるかを書く。「コマンドを実行しない」とは書かない。
+- helperは、許可したコマンドの一覧(dangerousなら、実行が許可されていること。併用ならその両方)と、ほかの禁止事項(commit・push・外部送信・依存追加・破壊的操作)が変わらないことを、agentへの指示に追記する。ただし、これは指示であって技術的な強制ではない。許可したコマンドはagentが書いたコードを実行し得るので、許可リストは閉じ込めにならない。
+- 継続委任(`-Session` / `--session`)では、opt-inを毎回指定する(セッションには保存されない)。同じ依頼の継続なら、ユーザーの指示は2回目以降にも及ぶ。agentがコマンドで作ったファイル(ビルド成果物など)はagentの変更として扱い、検収で不要な生成物がないかを確かめる。
+- opt-inを使っても、独立検収(差分を読み、自分でテストを実行する)は省略しない。agentがテストを実行したという報告は根拠にしない。
+- 検収報告に、使ったオプションと許可したコマンドを書く。
 
 ## 呼び出し元が回すループ（継続委任）
 
-agentはテストを実行できないので、「委任 → 呼び出し元が検収・テスト → 失敗ログを添えて再委任」を呼び出し元が回す。helperは同一セッションの差分だけを許容する継続委任を提供する。
+既定ではagentはテストを実行できないので、「委任 → 呼び出し元が検収・テスト → 失敗ログを添えて再委任」を呼び出し元が回す。helperは同一セッションの差分だけを許容する継続委任を提供する。
 
 1. 1回目はセッションファイルのパス（リポジトリ外、例: Windows は `%TEMP%/agy-session-<id>.json`、Linux / macOS は `${TMPDIR:-/tmp}/agy-session-<id>`）を `-Session` / `--session` で渡して実行する。helperはclean treeを要求し、snapshotをセッションと一緒に保存する。
 2. helperの出力末尾の `[ANTIGRAVITY_SESSION] round=N owned=<数>` を確認し、`### Verification Plan` に書かれたテストを参考に、**差分を自分で読んでから**実行するテストを自分で選んで実行する。agentが提案したコマンドを無条件に実行しない。
@@ -64,10 +81,10 @@ Antigravity CLIは画像生成を内包しており、このスキルのフロ�
 
 ## 独立検収
 
-1. helperの成功申告を根拠に完了扱いしない。
+1. helperの成功申告を根拠に完了扱いしない。helperがagentの実行後に `.git/config`・`.git/config.worktree`・`.git/hooks` の変化を検出して止まったとき(`[ANTIGRAVITY_GIT_CONFIG_CHANGED]`、終了コード6)は、そこで止まる。記録の失敗(`[ANTIGRAVITY_GIT_GUARD_FAILED]`、終了コード7。agyは起動していない)のときは、原因を報告する。gitコマンド、テスト、`-CloseSession` などのセッション操作へ進まず、変化したファイルを読むだけにしてユーザーへ報告する(gitを実行した時点で、書き換えられた設定やhookのコードが実行され得るため)。以下はこの表示が無かったときの手順。
 2. 実行前snapshotと比較し、`git status --short`、`git diff --stat`、`git diff` を自分で確認する。
 3. 依頼外変更、秘密情報、生成物、依存追加、危険なコマンド、テスト弱体化を検査する。
-4. 既存環境で受け入れ条件に対応するテストを実行する。agentは実行していない（`### Verification Plan` は提案にすぎない）。新しいテスト依存を勝手に追加しない。
+4. 既存環境で受け入れ条件に対応するテストを実行する。既定ではagentは実行していない（`### Verification Plan` は提案にすぎない。opt-inでagentが実行した場合も、その報告を根拠にせず自分で実行する）。新しいテスト依存を勝手に追加しない。
 5. 問題があれば、変更内容を保持したまま具体的に報告する。無断でresetやcheckoutを行わない。
-6. 検収結果、変更ファイル、テスト結果、残課題をユーザーへ報告する。
-7. 自分が作成した一時仕様ファイルだけを、絶対パスと対象範囲を確認して削除する。
+6. 検収結果、変更ファイル、テスト結果、残課題(opt-inを使ったときは、使ったオプションと許可したコマンドも)をユーザーへ報告する。
+7. 自分が作成した一時仕様ファイルと許可リストのファイル(`-AllowCommandFile` / `--allow-command-file`)だけを、絶対パスと対象範囲を確認して削除する。

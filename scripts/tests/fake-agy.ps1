@@ -6,12 +6,23 @@ $reader = New-Object IO.StreamReader([Console]::OpenStandardInput(), (New-Object
 $inputText = $reader.ReadToEnd()
 [IO.File]::WriteAllText($env:FAKE_STDIN, $inputText, (New-Object Text.UTF8Encoding($false)))
 [IO.File]::WriteAllText($env:FAKE_CWD, (Get-Location).Path, (New-Object Text.UTF8Encoding($false)))
+if ($env:FAKE_ENV_FILE) { [IO.File]::WriteAllText($env:FAKE_ENV_FILE, $(if ($null -eq [Environment]::GetEnvironmentVariable("ANTIGRAVITY_ALLOW_DANGEROUS")) { "<unset>" } else { [Environment]::GetEnvironmentVariable("ANTIGRAVITY_ALLOW_DANGEROUS") }), (New-Object Text.UTF8Encoding($false))) }
 if ($env:FAKE_SETTINGS_COPY) {
     for ($i = 0; $i -lt $Arguments.Count - 1; $i++) {
         if ($Arguments[$i] -eq "--settings" -and (Test-Path -LiteralPath $Arguments[$i + 1])) { Copy-Item -LiteralPath $Arguments[$i + 1] -Destination $env:FAKE_SETTINGS_COPY -Force }
     }
 }
-if ($env:FAKE_WRITE_FILE) { [IO.File]::WriteAllText($env:FAKE_WRITE_FILE, "fake change", (New-Object Text.UTF8Encoding($false))) }
+if ($env:FAKE_WRITE_FILE) { $wc = $env:FAKE_WRITE_CONTENT; if (-not $wc) { $wc = "fake change" }; [IO.File]::WriteAllText($env:FAKE_WRITE_FILE, $wc, (New-Object Text.UTF8Encoding($false))) }
+if ($env:FAKE_LINK) {
+    # FAKE_LINK="<link path>|<target>", FAKE_LINK_TYPE=SymbolicLink|Junction: (re)creates a link (never descends into it)
+    $linkParts = $env:FAKE_LINK.Split([char]'|', 2)
+    $existing = Get-Item -LiteralPath $linkParts[0] -Force -ErrorAction SilentlyContinue
+    if ($existing) { if ($existing.PSIsContainer) { [IO.Directory]::Delete($linkParts[0]) } else { [IO.File]::Delete($linkParts[0]) } }
+    $linkType = $env:FAKE_LINK_TYPE; if (-not $linkType) { $linkType = "SymbolicLink" }
+    New-Item -ItemType $linkType -Path $linkParts[0] -Target $linkParts[1] | Out-Null
+}
+if ($env:FAKE_MKDIR) { New-Item -ItemType Directory -Path $env:FAKE_MKDIR -Force | Out-Null }
+if ($env:FAKE_RMDIR) { [IO.Directory]::Delete($env:FAKE_RMDIR, $true) }
 if ($env:FAKE_STDERR) { [Console]::Error.WriteLine($env:FAKE_STDERR) }
 
 $useJson = $false

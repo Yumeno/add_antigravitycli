@@ -28,7 +28,280 @@ display_join() {
     printf '%s' "$out"
 }
 
+# Git execution guard: a file change under .git (config, config.worktree, commondir, hooks/*) can make the
+# next git command run arbitrary code (core.fsmonitor, core.pager, diff.external, hooks ...). So the state of
+# these files is recorded before agy starts, and after agy exits it is compared by reading the files directly,
+# before any git command runs. This code never calls git.
+# Record format (one entry per path, identical in antigravity-implement.ps1):
+#   file <sha256 of the content>      a regular file
+#   symlink <link target string>      a symbolic link: never followed, a link to a directory is one entry and
+#                                     is not descended into
+#   other                             anything else (FIFO, device, socket): only the kind, never opened
+# Directories are descended into (except links); a hooks directory that is itself a link is one entry.
+# Any failure to list, open, hash or resolve something makes guard_collect return 1 (message in GUARD_ERR);
+# the callers then stop without running git.
+GUARD_ERR=''
+declare -A GUARD_STACK=() GUARD_DONE=()
+guard_entry() {
+    local f="$1" h t
+    if [[ -L "$f" ]]; then
+        t="$(readlink -- "$f")" || return 1
+        printf 'symlink %s' "$t"; return 0
+    fi
+    [[ -d "$f" ]] && return 1                      # directories are never entries
+    [[ -f "$f" ]] || { printf 'other'; return 0; }   # FIFO, device, socket ...: only the kind, never opened
+    guard_sha "$f"
+}
+guard_sha() {
+    # guard_sha FILE: prints "file <sha256>" of the content (read through links)
+    local h
+    if command -v sha256sum >/dev/null 2>&1; then h="$(sha256sum -- "$1")" || return 1
+    else h="$(shasum -a 256 -- "$1")" || return 1; fi
+    h="${h#\\}"; h="${h%% *}"
+    [[ "$h" =~ ^[0-9a-f]{64}$ ]] || return 1
+    printf 'file %s' "$h"
+}
+# --- config include following (git's include.path / includeIf.<condition>.path), parsed without git ---
+# The parser mirrors git's config.c: case-insensitive section and variable names, "..." subsections, quoted
+# values with \n \t \b \\ \" escapes, ; and # comments, backslash-newline continuation, CRLF, leading BOM.
+# Anything it cannot parse, and anything it cannot resolve (~user/, %(prefix)/, empty paths, a directory as the
+# target, nesting deeper than 10, a cycle), is a failure: the guard stops instead of guessing.
+# Conditions of includeIf are never evaluated: every includeIf target is followed.
+guard_is_space() { [[ "$1" == ' ' || "$1" == $'\t' || "$1" == $'\n' || "$1" == $'\r' ]]; }
+guard_parse_config() {
+    # guard_parse_config TEXT: fills GUARD_INC with the values of every "path" variable of include/includeIf sections
+    local LC_ALL=C
+    local t="$1" n i=0 c sec first name val quote space comment isinc=0
+    GUARD_INC=()
+    n=${#t}
+    while (( i < n )); do
+        c="${t:i:1}"
+        if guard_is_space "$c"; then i=$((i + 1)); continue; fi
+        if [[ "$c" == '#' || "$c" == ';' ]]; then
+            while (( i < n )) && [[ "${t:i:1}" != $'\n' ]]; do i=$((i + 1)); done
+            continue
+        fi
+        if [[ "$c" == '[' ]]; then
+            i=$((i + 1)); sec=''
+            while :; do
+                (( i < n )) || return 1
+                c="${t:i:1}"; i=$((i + 1))
+                if [[ "$c" == ']' ]]; then break; fi
+                if guard_is_space "$c"; then
+                    [[ "$c" != $'\n' ]] || return 1
+                    while :; do
+                        (( i < n )) || return 1
+                        c="${t:i:1}"; i=$((i + 1))
+                        [[ "$c" != $'\n' ]] || return 1
+                        guard_is_space "$c" || break
+                    done
+                    [[ "$c" == '"' ]] || return 1
+                    while :; do
+                        (( i < n )) || return 1
+                        c="${t:i:1}"; i=$((i + 1))
+                        [[ "$c" != $'\n' ]] || return 1
+                        [[ "$c" != '"' ]] || break
+                        if [[ "$c" == '\' ]]; then
+                            (( i < n )) || return 1
+                            c="${t:i:1}"; i=$((i + 1))
+                            [[ "$c" != $'\n' ]] || return 1
+                        fi
+                    done
+                    (( i < n )) && [[ "${t:i:1}" == ']' ]] || return 1
+                    i=$((i + 1)); break
+                fi
+                case "$c" in
+                    [a-zA-Z0-9.-]) sec+="$c" ;;
+                    *) return 1 ;;
+                esac
+            done
+            sec="${sec,,}"; first="${sec%%.*}"
+            if [[ "$first" == include || "$first" == includeif ]]; then isinc=1; else isinc=0; fi
+            continue
+        fi
+        case "$c" in
+            [a-zA-Z]) ;;
+            *) return 1 ;;
+        esac
+        name=''
+        while (( i < n )); do
+            c="${t:i:1}"
+            case "$c" in
+                [a-zA-Z0-9-]) name+="$c"; i=$((i + 1)) ;;
+                *) break ;;
+            esac
+        done
+        name="${name,,}"
+        while (( i < n )) && [[ "${t:i:1}" == ' ' || "${t:i:1}" == $'\t' ]]; do i=$((i + 1)); done
+        if (( i >= n )) || [[ "${t:i:1}" == $'\n' ]]; then
+            # a variable without a value: git refuses a valueless include path, so do we
+            if (( isinc )) && [[ "$name" == path ]]; then return 1; fi
+            continue
+        fi
+        [[ "${t:i:1}" == '=' ]] || return 1
+        i=$((i + 1))
+        val=''; quote=0; space=0; comment=0
+        while :; do
+            if (( i >= n )); then c=$'\n'; else c="${t:i:1}"; i=$((i + 1)); fi
+            if [[ "$c" == $'\n' ]]; then
+                (( quote == 0 )) || return 1
+                break
+            fi
+            if (( comment )); then continue; fi
+            if (( quote == 0 )) && guard_is_space "$c"; then
+                if [[ -n "$val" ]]; then space=$((space + 1)); fi
+                continue
+            fi
+            if (( quote == 0 )) && [[ "$c" == ';' || "$c" == '#' ]]; then comment=1; continue; fi
+            while (( space > 0 )); do val+=' '; space=$((space - 1)); done
+            if [[ "$c" == '\' ]]; then
+                if (( i >= n )); then c=$'\n'; else c="${t:i:1}"; i=$((i + 1)); fi
+                case "$c" in
+                    $'\n') ;;
+                    t) val+=$'\t' ;;
+                    b) val+=$'\b' ;;
+                    n) val+=$'\n' ;;
+                    '\') val+='\' ;;
+                    '"') val+='"' ;;
+                    *) return 1 ;;
+                esac
+                continue
+            fi
+            if [[ "$c" == '"' ]]; then quote=$((1 - quote)); continue; fi
+            val+="$c"
+        done
+        if (( isinc )) && [[ "$name" == path ]]; then GUARD_INC+=("$val"); fi
+    done
+    return 0
+}
+guard_resolve_include() {
+    # guard_resolve_include VALUE INCLUDING_FILE: sets GUARD_RESOLVED (git rules: ~/ = home, relative = next to the
+    # including file; ~user/ and %(prefix)/ are not supported and fail)
+    local v="$1" from="$2"
+    GUARD_RESOLVED=''
+    [[ -n "$v" ]] || return 1
+    case "$v" in
+        '~/'*) [[ -n "${HOME:-}" ]] || return 1; GUARD_RESOLVED="$HOME/${v#\~/}"; return 0 ;;
+        '~'*) return 1 ;;
+        '%(prefix)/'*) return 1 ;;
+    esac
+    if [[ "$v" == /* || "$v" =~ ^[A-Za-z]:[\\/] || "$v" == '\\'* ]]; then GUARD_RESOLVED="$v"; else GUARD_RESOLVED="${from%/*}/$v"; fi
+    return 0
+}
+guard_add_config() {
+    # guard_add_config FILE DEPTH ARRAYNAME: parses FILE (an already recorded config file) and records every include target
+    local f="$1" depth="$2" text target v e k
+    local -n _gg="$3"
+    local -a incs
+    if (( depth > 10 )); then GUARD_ERR="config include nesting is deeper than 10 at $f"; return 1; fi
+    if [[ "${GUARD_STACK[$f]-}" == 1 ]]; then GUARD_ERR="config include cycle at $f"; return 1; fi
+    if [[ -n "${GUARD_DONE[$f]+x}" ]]; then return 0; fi
+    GUARD_STACK["$f"]=1
+    if ! text="$(cat -- "$f" && printf x)"; then GUARD_ERR="cannot read config file $f"; return 1; fi
+    text="${text%x}"
+    text="${text//$'\r\n'/$'\n'}"
+    text="${text#$'\xef\xbb\xbf'}"
+    if ! guard_parse_config "$text"; then GUARD_ERR="cannot parse config file $f"; return 1; fi
+    incs=("${GUARD_INC[@]+"${GUARD_INC[@]}"}")
+    for v in "${incs[@]+"${incs[@]}"}"; do
+        guard_resolve_include "$v" "$f" || { GUARD_ERR="cannot resolve include path '$v' in $f"; return 1; }
+        target="$GUARD_RESOLVED"
+        if [[ -L "$target" ]]; then
+            e="$(guard_entry "$target")" || { GUARD_ERR="cannot record included file $target"; return 1; }
+            _gg["$target"]="$e"
+            if [[ -f "$target" ]]; then
+                e="$(guard_sha "$target")" || { GUARD_ERR="cannot record included file $target"; return 1; }
+                _gg["$target (link content)"]="$e"
+                guard_add_config "$target" $((depth + 1)) "$3" || return 1
+            elif [[ -e "$target" ]]; then GUARD_ERR="included path is not a file: $target"; return 1
+            else _gg["$target (link content)"]="missing"; fi
+        elif [[ -f "$target" ]]; then
+            e="$(guard_entry "$target")" || { GUARD_ERR="cannot record included file $target"; return 1; }
+            _gg["$target"]="$e"
+            guard_add_config "$target" $((depth + 1)) "$3" || return 1
+        elif [[ -e "$target" ]]; then GUARD_ERR="included path is not a file: $target"; return 1
+        else _gg["$target"]="missing"; fi
+    done
+    GUARD_STACK["$f"]=0
+    GUARD_DONE["$f"]=1
+    return 0
+}
+guard_collect() {
+    # guard_collect ARRAYNAME: fills an associative array path -> entry; returns 1 (GUARD_ERR set) on any failure
+    local -n _g="$1"
+    _g=()
+    GUARD_ERR=''
+    GUARD_STACK=(); GUARD_DONE=()
+    local dot_git="$ROOT/.git" git_dir common text p c f dir name list errf e
+    git_dir="$dot_git"
+    if [[ -L "$dot_git" || ! -d "$dot_git" ]]; then
+        [[ -f "$dot_git" ]] || { GUARD_ERR="cannot read $dot_git"; return 1; }
+        e="$(guard_entry "$dot_git")" || { GUARD_ERR="cannot record $dot_git"; return 1; }
+        _g["$dot_git (gitdir file)"]="$e"
+        IFS= read -r text <"$dot_git" || [[ -n "$text" ]] || { GUARD_ERR="cannot read $dot_git"; return 1; }
+        text="${text%$'\r'}"
+        [[ "$text" == gitdir:* ]] || { GUARD_ERR="$dot_git has no gitdir line"; return 1; }
+        p="${text#gitdir:}"; p="${p#"${p%%[![:space:]]*}"}"; p="${p%"${p##*[![:space:]]}"}"
+        [[ -n "$p" ]] || { GUARD_ERR="$dot_git has an empty gitdir"; return 1; }
+        [[ "$p" == /* || "$p" =~ ^[A-Za-z]:[\\/] ]] || p="$ROOT/$p"
+        git_dir="$p"
+        [[ -d "$git_dir" ]] || { GUARD_ERR="gitdir not found: $git_dir"; return 1; }
+    fi
+    common="$git_dir"
+    if [[ -e "$git_dir/commondir" || -L "$git_dir/commondir" ]]; then
+        e="$(guard_entry "$git_dir/commondir")" || { GUARD_ERR="cannot record $git_dir/commondir"; return 1; }
+        _g["$git_dir/commondir"]="$e"
+        IFS= read -r c <"$git_dir/commondir" || [[ -n "$c" ]] || { GUARD_ERR="cannot read $git_dir/commondir"; return 1; }
+        c="${c%$'\r'}"
+        [[ -n "$c" ]] || { GUARD_ERR="commondir is empty: $git_dir/commondir"; return 1; }
+        [[ "$c" == /* || "$c" =~ ^[A-Za-z]:[\\/] ]] || c="$git_dir/$c"
+        common="$c"
+        [[ -d "$common" ]] || { GUARD_ERR="commondir target not found: $common"; return 1; }
+    fi
+    for dir in "$common" "$git_dir"; do
+        for name in config config.worktree; do
+            f="$dir/$name"
+            if [[ -e "$f" || -L "$f" ]]; then
+                e="$(guard_entry "$f")" || { GUARD_ERR="cannot record $f"; return 1; }
+                _g["$f"]="$e"
+                guard_add_config "$f" 0 "$1" || return 1     # follow include.path / includeIf.*.path (never evaluates conditions)
+            fi
+        done
+    done
+    if [[ -e "$common/hooks" || -L "$common/hooks" ]]; then
+        if [[ -L "$common/hooks" || ! -d "$common/hooks" ]]; then
+            # hooks itself is a link (or not a directory): one entry, nothing inside is looked at
+            e="$(guard_entry "$common/hooks")" || { GUARD_ERR="cannot record $common/hooks"; return 1; }
+            _g["$common/hooks"]="$e"
+        else
+            _g["$common/hooks"]="dir"               # the existence of a real hooks directory is recorded too
+            list="$(mktemp)" || { GUARD_ERR="mktemp failed"; return 1; }
+            errf="$list.err"
+            # everything that is not a directory (files, links, others); directories are descended into, links are not
+            if ! find "$common/hooks" -mindepth 1 ! -type d -print0 >"$list" 2>"$errf"; then
+                GUARD_ERR="cannot list $common/hooks"; rm -f "$list" "$errf"; return 1
+            fi
+            while IFS= read -r -d '' f; do
+                e="$(guard_entry "$f")" || { GUARD_ERR="cannot record $f"; rm -f "$list" "$errf"; return 1; }
+                _g["$f"]="$e"
+            done <"$list"
+            rm -f "$list" "$errf"
+        fi
+    fi
+    return 0
+}
+guard_compare() {
+    # guard_compare BEFORE AFTER: prints one line per change
+    local -n _b="$1" _a="$2"
+    local k
+    for k in "${!_b[@]}"; do
+        if [[ -z "${_a[$k]+x}" ]]; then printf 'removed: %s\n' "$k"
+        elif [[ "${_a[$k]}" != "${_b[$k]}" ]]; then printf 'modified: %s\n' "$k"; fi
+    done
+    for k in "${!_a[@]}"; do [[ -n "${_b[$k]+x}" ]] || printf 'added: %s\n' "$k"; done
+}
 REPO=''; SPEC_FILE=''; MODEL=''; TIMEOUT=600; ATTACHMENTS=(); SESSION=''; CLOSE_SESSION=0; ADOPT_CHANGES=0
+ALLOW_COMMAND=''; ALLOW_COMMAND_SET=0; ALLOW_COMMAND_FILE=''; ALLOW_COMMAND_FILE_SET=0; DANGEROUS=0
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --repo) [[ $# -ge 2 ]] || die '--repo requires a value.'; REPO="$2"; shift 2 ;;
@@ -39,6 +312,17 @@ while [[ $# -gt 0 ]]; do
         --session) [[ $# -ge 2 ]] || die '--session requires a value.'; SESSION="$2"; shift 2 ;;
         --close-session) CLOSE_SESSION=1; shift ;;
         --adopt-changes) ADOPT_CHANGES=1; shift ;;
+        --allow-command)
+            [[ $# -ge 2 ]] || die '--allow-command requires a value.'
+            [[ "$ALLOW_COMMAND_SET" -eq 0 ]] || die '--allow-command can be given only once (use --allow-command-file for several).'
+            ALLOW_COMMAND="$2"; ALLOW_COMMAND_SET=1; shift 2 ;;
+        --allow-command-file)
+            [[ $# -ge 2 ]] || die '--allow-command-file requires a value.'
+            [[ "$ALLOW_COMMAND_FILE_SET" -eq 0 ]] || die '--allow-command-file can be given only once.'
+            ALLOW_COMMAND_FILE="$2"; ALLOW_COMMAND_FILE_SET=1; shift 2 ;;
+        --dangerously-skip-permissions)
+            [[ "$DANGEROUS" -eq 0 ]] || die '--dangerously-skip-permissions can be given only once.'
+            DANGEROUS=1; shift ;;
         *) die "Unknown option: $1" ;;
     esac
 done
@@ -51,6 +335,28 @@ else
 fi
 if [[ "$ADOPT_CHANGES" -eq 1 && ( -z "$SESSION" || "$CLOSE_SESSION" -eq 1 ) ]]; then
     die '--adopt-changes is only valid when continuing a session.'
+fi
+# Opt-in command execution (issue #34): the wrapper checks the key and every command first, in a mode that
+# creates nothing, so a rejected opt-in leaves no snapshot, session, lock or temporary file behind.
+# The user's --allow-command-file is read exactly once: it is copied to a private temporary file, and both the
+# validation and the real run (and the prompt listing) use that copy, so the validated list is the list used.
+ALLOW_COPY=''
+allow_cleanup() { [[ -z "$ALLOW_COPY" ]] || rm -f "$ALLOW_COPY"; ALLOW_COPY=''; }
+trap allow_cleanup EXIT
+if [[ "$ALLOW_COMMAND_FILE_SET" -eq 1 ]]; then
+    [[ -f "$ALLOW_COMMAND_FILE" ]] || die "Allow command file not found: $ALLOW_COMMAND_FILE"
+    ALLOW_COPY="$(mktemp "${TMPDIR:-/tmp}/antigravity_allow.XXXXXX")" || die 'Unable to create temporary allow command file.'
+    cp -- "$ALLOW_COMMAND_FILE" "$ALLOW_COPY" || die "Unable to read allow command file: $ALLOW_COMMAND_FILE"
+    ALLOW_COMMAND_FILE="$ALLOW_COPY"
+fi
+if [[ "$ALLOW_COMMAND_SET" -eq 1 || "$ALLOW_COMMAND_FILE_SET" -eq 1 || "$DANGEROUS" -eq 1 ]]; then
+    VALIDATE_ARGS=(--validate-exec-opt-in-only)
+    if [[ "$ALLOW_COMMAND_SET" -eq 1 ]]; then VALIDATE_ARGS+=(--allow-command "$ALLOW_COMMAND"); fi
+    if [[ "$ALLOW_COMMAND_FILE_SET" -eq 1 ]]; then VALIDATE_ARGS+=(--allow-command-file "$ALLOW_COMMAND_FILE"); fi
+    [[ "$DANGEROUS" -eq 0 ]] || VALIDATE_ARGS+=(--dangerously-skip-permissions)
+    validate_code=0
+    "$WRAPPER" "${VALIDATE_ARGS[@]}" || validate_code=$?
+    [[ "$validate_code" -eq 0 ]] || exit "$validate_code"
 fi
 ROOT="$(git -C "$REPO" rev-parse --show-toplevel 2>/dev/null)" || die 'Not a Git repository.'
 ROOT="$(cd "$ROOT" && pwd -P)"
@@ -93,6 +399,7 @@ acquire_lock() {
     die "Session is locked by another run (lock: $LOCK_PATH, $info). Remove the lock file manually if that run is no longer active."
 }
 release_lock() {
+    allow_cleanup
     [[ "$LOCK_HELD" -eq 1 ]] || return 0
     rm -f "$LOCK_PATH"
     LOCK_HELD=0
@@ -313,16 +620,63 @@ cleanup() {
     release_lock
 }
 trap cleanup EXIT HUP INT TERM
+# Opt-in command execution (issue #34). The wrapper validates the commands and the environment key
+# (ANTIGRAVITY_ALLOW_DANGEROUS=1) and rejects before starting agy; this block only forwards the options
+# and tells the agent what is allowed (read leniently: a file the wrapper will reject is simply not listed).
+ALLOW_FOR_PROMPT=()
+if [[ "$ALLOW_COMMAND_SET" -eq 1 && -n "$ALLOW_COMMAND" ]]; then ALLOW_FOR_PROMPT+=("$ALLOW_COMMAND"); fi
+if [[ "$ALLOW_COMMAND_FILE_SET" -eq 1 && -f "$ALLOW_COMMAND_FILE" ]]; then
+    allow_n=0
+    while IFS= read -r allow_line || [[ -n "$allow_line" ]]; do
+        allow_n=$((allow_n + 1))
+        allow_line="${allow_line%$'\r'}"
+        if [[ "$allow_n" -eq 1 ]]; then allow_line="${allow_line#$'\xef\xbb\xbf'}"; fi
+        [[ -n "${allow_line//[ $'\t']/}" ]] || continue
+        ALLOW_FOR_PROMPT+=("$allow_line")
+    done <"$ALLOW_COMMAND_FILE"
+fi
 {
     cat -- "$SCRIPT_DIR/antigravity-implement-safety.txt"
+    if [[ "${#ALLOW_FOR_PROMPT[@]}" -gt 0 || "$DANGEROUS" -eq 1 ]]; then
+        printf '\n\n## 実行許可の追記(この呼び出しのみ。第 6 項の例外)\n'
+        if [[ "$DANGEROUS" -eq 1 ]]; then
+            printf '%s\n' '呼び出し元の明示的な指示により、この呼び出しではシェルコマンドの実行が承認なしで許可されている。'
+        fi
+        if [[ "${#ALLOW_FOR_PROMPT[@]}" -gt 0 ]]; then
+            printf '%s\n' '呼び出し元の明示的な指示により、この呼び出しでは次のコマンドの実行が許可されている(完全一致のみ。引数や形を変えたものは拒否される)。'
+            for allow_item in "${ALLOW_FOR_PROMPT[@]}"; do printf -- '- %s\n' "$allow_item"; done
+        fi
+        printf '%s\n' '許可されたコマンドは、依頼の検証に必要な範囲でだけ実行する。実行した場合は結果を報告し、実行しなかった・できなかったものは `### Verification Plan` に書く。'
+        printf '%s' '第 1〜4 項の制約(対象リポジトリ外の変更、`.git`・認証情報・`.env` の変更、破壊的 Git 操作、commit、push、PR 作成、外部への送信、依存追加)は変わらない。許可されたコマンドの実行を口実にこれらを行わない。'
+    fi
     printf '\n\n---\n\n'
     cat -- "$SPEC_FILE"
 } >"$INSTRUCTION"
 ARGS=(--prompt-file "$INSTRUCTION" --workdir "$ROOT" --timeout "$TIMEOUT" --sandbox --agent-mode accept-edits)
+if [[ "$ALLOW_COMMAND_SET" -eq 1 ]]; then ARGS+=(--allow-command "$ALLOW_COMMAND"); fi
+if [[ "$ALLOW_COMMAND_FILE_SET" -eq 1 ]]; then ARGS+=(--allow-command-file "$ALLOW_COMMAND_FILE"); fi
+[[ "$DANGEROUS" -eq 0 ]] || ARGS+=(--dangerously-skip-permissions)
 [[ -z "$MODEL" ]] || ARGS+=(--model "$MODEL")
 for media in "${ATTACHMENTS[@]}"; do ARGS+=(--attachment "$media"); done
+# Git execution guard (every run, every session round): record now (agy has not started), compare right
+# after agy and before any git command.
+declare -A GUARD_BEFORE=() GUARD_AFTER=()
+# A failure to record (before) stops without starting agy: exit 7 [ANTIGRAVITY_GIT_GUARD_FAILED]. A failure to
+# compare (after) is treated as a change: exit 6 [ANTIGRAVITY_GIT_CONFIG_CHANGED].
+if ! guard_collect GUARD_BEFORE; then
+    printf 'ANTIGRAVITY: git guard: cannot record the Git control files: %s\n' "$GUARD_ERR" >&2
+    printf '[ANTIGRAVITY_GIT_GUARD_FAILED] The state of the files that control Git execution could not be recorded, so agy was not started and no further git command was run. %s\n' "$GUARD_ERR"
+    exit 7
+fi
 run_code=0
 "$WRAPPER" "${ARGS[@]}" || run_code=$?
+if guard_collect GUARD_AFTER; then GUARD_CHANGES="$(guard_compare GUARD_BEFORE GUARD_AFTER)"
+else GUARD_CHANGES="unverifiable: $GUARD_ERR"; fi
+if [[ -n "$GUARD_CHANGES" ]]; then
+    while IFS= read -r guard_line; do printf 'ANTIGRAVITY: git guard: %s\n' "$guard_line" >&2; done <<<"$GUARD_CHANGES"
+    printf '[ANTIGRAVITY_GIT_CONFIG_CHANGED] Files that control Git execution changed during the run, so no git command was run (no verification, no session update; the working tree was left as is). Changed: %s\n' "$(printf '%s' "$GUARD_CHANGES" | tr '\n' ';' | sed 's/;/; /g; s/; $//')"
+    exit 6
+fi
 check_code=0
 "$VERIFY" check --repo "$ROOT" --snapshot "$SNAP" || check_code=$?
 

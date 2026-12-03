@@ -9,7 +9,11 @@
     [string]$AgentMode = "default",
     [int]$Timeout = 180,
     [string]$SetModel = "",
-    [switch]$ShowModel
+    [switch]$ShowModel,
+    [string]$AllowCommand = "",
+    [string]$AllowCommandFile = "",
+    [switch]$DangerouslySkipPermissions,
+    [switch]$ValidateExecOptInOnly
 )
 
 [Console]::OutputEncoding = New-Object Text.UTF8Encoding($false)
@@ -176,6 +180,62 @@ function Quote-Arg([string]$Value) {
     return '"' + ($Value -replace '(\\*)"', '$1$1\"' -replace '(\\+)$', '$1$1') + '"'
 }
 
+# Opt-in command execution (issue #34). Default stays "no shell commands". Using either opt-in requires
+# the caller to set ANTIGRAVITY_ALLOW_DANGEROUS=1 for this very invocation. The key and every command are
+# validated here, right after parameter binding and before any early exit (-SetModel/-ShowModel) or
+# temporary resource (workdir, media, settings file). -ValidateExecOptInOnly (internal, used by the
+# implement helper) stops after this validation without creating anything.
+$allowCommands = New-Object Collections.Generic.List[string]
+$allowRequested = $PSBoundParameters.ContainsKey('AllowCommand') -or $PSBoundParameters.ContainsKey('AllowCommandFile')
+$dangerous = [bool]$DangerouslySkipPermissions
+if ($ValidateExecOptInOnly) {
+    # Internal validate-only mode: it needs at least one opt-in option and accepts nothing else.
+    if (-not ($allowRequested -or $dangerous)) { Fail 1 "-ValidateExecOptInOnly requires -AllowCommand, -AllowCommandFile or -DangerouslySkipPermissions." }
+    $optInKeys = @('AllowCommand', 'AllowCommandFile', 'DangerouslySkipPermissions', 'ValidateExecOptInOnly')
+    $otherKeys = @($PSBoundParameters.Keys | Where-Object { $optInKeys -notcontains $_ })
+    if ($otherKeys.Count) { Fail 1 "-ValidateExecOptInOnly cannot be combined with other options (got: $($otherKeys -join ', '))." }
+}
+if (($allowRequested -or $dangerous) -and $env:ANTIGRAVITY_ALLOW_DANGEROUS -cne '1') {
+    Fail 1 "-AllowCommand, -AllowCommandFile and -DangerouslySkipPermissions require the environment variable ANTIGRAVITY_ALLOW_DANGEROUS=1 on this invocation."
+}
+# Whitespace at either end (U+0020, NBSP, U+1680, U+2000-200A, U+2028/2029, U+202F, U+205F, U+3000) and
+# invisible/format characters anywhere (zero-width, bidi controls, invisible operators, BOM) are rejected.
+$AllowEdgeSpaceRegex = '^[    -     　]|[    -     　]\z'
+$AllowInvisibleRegex = '[​-‏‪-‮⁠-⁤⁦-⁩﻿]'
+function Add-AllowCommand([string]$Value, [string]$Source) {
+    if ($Value.Length -eq 0) { Fail 1 "Allowed command from $Source is empty." }
+    if ($Value -match '\p{Cc}') { Fail 1 "Allowed command from $Source contains a control character." }
+    if ($Value -match $AllowInvisibleRegex) { Fail 1 "Allowed command from $Source contains an invisible or formatting character." }
+    if ($Value -match $AllowEdgeSpaceRegex) { Fail 1 "Allowed command from $Source has leading or trailing whitespace." }
+    if ($Value.Contains("*")) { Fail 1 "Allowed command from $Source contains '*' (wildcards are not allowed)." }
+    if ($Value.StartsWith("regex:", [StringComparison]::OrdinalIgnoreCase)) { Fail 1 "Allowed command from $Source starts with 'regex:' (not allowed)." }
+    if ([Text.Encoding]::UTF8.GetByteCount($Value) -gt 1000) { Fail 1 "Allowed command from $Source is longer than 1000 bytes (UTF-8)." }
+    if ($script:allowCommands.Count -ge 10) { Fail 1 "At most 10 allowed commands are accepted." }
+    $script:allowCommands.Add($Value)
+}
+if ($PSBoundParameters.ContainsKey('AllowCommand')) { Add-AllowCommand $AllowCommand "-AllowCommand" }
+if ($PSBoundParameters.ContainsKey('AllowCommandFile')) {
+    if (-not (Test-Path -LiteralPath $AllowCommandFile -PathType Leaf)) { Fail 1 "Allow command file not found: $AllowCommandFile" }
+    # The file is read exactly once, and strictly: invalid UTF-8 is rejected instead of being replaced by U+FFFD.
+    # Lines are split on CRLF and LF (a lone CR stays in the line and is rejected as a control character, like in the sh wrapper).
+    try { $allowText = (New-Object Text.UTF8Encoding($false, $true)).GetString([IO.File]::ReadAllBytes($AllowCommandFile)) }
+    catch [Text.DecoderFallbackException] { Fail 1 "Allow command file is not valid UTF-8: $AllowCommandFile" }
+    catch { Fail 1 "Unable to read allow command file: $AllowCommandFile" }
+    $allowLineNo = 0
+    foreach ($allowLine in @($allowText -split "`r`n|`n")) {
+        $allowLineNo++
+        if ($allowLineNo -eq 1 -and $allowLine.Length -gt 0 -and $allowLine[0] -eq [char]0xFEFF) { $allowLine = $allowLine.Substring(1) }
+        if ($allowLine -match '^[ \t]*$') { continue }
+        Add-AllowCommand $allowLine "-AllowCommandFile line $allowLineNo"
+    }
+}
+if (($allowRequested -or $dangerous) -and ($SetModel -or $ShowModel)) {
+    Fail 1 "-SetModel and -ShowModel cannot be combined with -AllowCommand, -AllowCommandFile or -DangerouslySkipPermissions."
+}
+# The key is only for this wrapper: agy and the commands it runs must not inherit it (they could re-run a wrapper).
+Remove-Item Env:ANTIGRAVITY_ALLOW_DANGEROUS -ErrorAction SilentlyContinue
+if ($ValidateExecOptInOnly) { exit 0 }
+
 if ($SetModel) {
     Validate-Model $SetModel "-SetModel"
     $configDir = Split-Path -Parent $ConfigFile
@@ -252,20 +312,25 @@ if ($OwnedMediaDir) { $agyArgs += @("--add-dir", $OwnedMediaDir) }
 # passed: it pins permissions.allow to empty so the user's allow list never applies (shell commands
 # are denied in every mode), and for "default" it also selects the mode (agy has no --mode value for
 # it). "accept-edits" additionally uses --mode.
-$settingsJson = '{"permissions":{"allow":[]}}'
+# With -AllowCommand/-AllowCommandFile the allow list holds exactly those commands as command(<text>)
+# entries (exact match); JSON-escaping only needs \ and " because control characters were rejected.
+$allowItems = (@($allowCommands | ForEach-Object { '"' + ("command(" + $_ + ")").Replace('\', '\\').Replace('"', '\"') + '"' })) -join ","
+$settingsJson = '{"permissions":{"allow":[' + $allowItems + ']}}'
 if ($AgentMode -ceq "accept-edits") {
     $agyArgs += @("--mode", "accept-edits")
 } else {
-    $settingsJson = '{"agentMode":"","permissions":{"allow":[]}}'
+    $settingsJson = '{"agentMode":"","permissions":{"allow":[' + $allowItems + ']}}'
 }
+if ($dangerous) { $agyArgs += "--dangerously-skip-permissions" }
 $OwnedSettingsFile = Join-Path $env:TEMP ("antigravity-settings-" + [guid]::NewGuid().ToString("N") + ".json")
 try { [IO.File]::WriteAllText($OwnedSettingsFile, $settingsJson, (New-Object Text.UTF8Encoding($false))) }
 catch { Fail 1 "Unable to write temporary settings file: $($_.Exception.Message)" }
 $agyArgs += @("--settings", $OwnedSettingsFile)
 $killDeadlineSeconds = $Timeout + $KillGraceSeconds
-[Console]::Error.WriteLine("ANTIGRAVITY: workdir=$resolvedWorkDir timeout=${Timeout}s agent_mode=$AgentMode kill_deadline=${killDeadlineSeconds}s")
+[Console]::Error.WriteLine("ANTIGRAVITY: workdir=$resolvedWorkDir timeout=${Timeout}s agent_mode=$AgentMode allow_commands=$($allowCommands.Count) dangerous=$(if ($dangerous) { 1 } else { 0 }) kill_deadline=${killDeadlineSeconds}s")
 if ($Model) { $agyArgs += @("--model", $Model); [Console]::Error.WriteLine("MODEL: $Model") }
 $info = New-Object Diagnostics.ProcessStartInfo
+[void]$info.EnvironmentVariables.Remove("ANTIGRAVITY_ALLOW_DANGEROUS")
 if ([IO.Path]::GetExtension($agy) -ieq ".cmd" -or [IO.Path]::GetExtension($agy) -ieq ".bat") {
     foreach ($value in @($agy) + $agyArgs) {
         if ($value -match '[\r\n&|<>^%!()"]') { Fail 1 "Unsafe character in argument for cmd.exe dispatch: $value" }

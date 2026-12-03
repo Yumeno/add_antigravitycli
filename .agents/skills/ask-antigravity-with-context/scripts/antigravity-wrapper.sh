@@ -71,8 +71,21 @@ SHOW_MODEL=0
 AGENT_MODE=default
 SETTINGS_FILE=''
 ATTACHMENTS=()
+# Opt-in command execution (issue #34); see the validation block after the option parsing.
+ALLOW_COMMAND=''
+ALLOW_COMMAND_SET=0
+ALLOW_COMMAND_FILE=''
+ALLOW_COMMAND_FILE_SET=0
+DANGEROUS=0
+VALIDATE_EXEC_OPT_IN_ONLY=0
+ALLOW_COMMANDS=()
 
+OTHER_OPTS=0
 while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --allow-command|--allow-command-file|--dangerously-skip-permissions|--validate-exec-opt-in-only) ;;
+        *) OTHER_OPTS=1 ;;
+    esac
     case "$1" in
         --prompt) need_value "$1" "$(( $# - 1 ))"; PROMPT="$2"; shift 2 ;;
         --prompt-file) need_value "$1" "$(( $# - 1 ))"; PROMPT_FILE="$2"; shift 2 ;;
@@ -86,9 +99,150 @@ while [[ $# -gt 0 ]]; do
         --sandbox) SANDBOX=1; shift ;;
         --set-model) need_value "$1" "$(( $# - 1 ))"; SET_MODEL="$2"; shift 2 ;;
         --show-model) SHOW_MODEL=1; shift ;;
+        --allow-command)
+            need_value "$1" "$(( $# - 1 ))"
+            [[ "$ALLOW_COMMAND_SET" -eq 0 ]] || die 1 '--allow-command can be given only once (use --allow-command-file for several).'
+            ALLOW_COMMAND="$2"; ALLOW_COMMAND_SET=1; shift 2 ;;
+        --allow-command-file)
+            need_value "$1" "$(( $# - 1 ))"
+            [[ "$ALLOW_COMMAND_FILE_SET" -eq 0 ]] || die 1 '--allow-command-file can be given only once.'
+            ALLOW_COMMAND_FILE="$2"; ALLOW_COMMAND_FILE_SET=1; shift 2 ;;
+        --dangerously-skip-permissions)
+            [[ "$DANGEROUS" -eq 0 ]] || die 1 '--dangerously-skip-permissions can be given only once.'
+            DANGEROUS=1; shift ;;
+        --validate-exec-opt-in-only) VALIDATE_EXEC_OPT_IN_ONLY=1; shift ;;
         *) die 1 "Unknown option: $1" ;;
     esac
 done
+
+# Opt-in command execution (issue #34). Default stays "no shell commands". Using either opt-in requires
+# the caller to set ANTIGRAVITY_ALLOW_DANGEROUS=1 for this very invocation. The key and every command are
+# validated here, right after option parsing and before any early exit (--set-model/--show-model) or
+# temporary resource (workdir, media, settings file). --validate-exec-opt-in-only (internal, used by the
+# implement helper) stops after this validation without creating anything.
+if [[ "$VALIDATE_EXEC_OPT_IN_ONLY" -eq 1 ]]; then
+    # Internal validate-only mode: it needs at least one opt-in option and accepts nothing else.
+    [[ "$ALLOW_COMMAND_SET" -eq 1 || "$ALLOW_COMMAND_FILE_SET" -eq 1 || "$DANGEROUS" -eq 1 ]] ||
+        die 1 '--validate-exec-opt-in-only requires --allow-command, --allow-command-file or --dangerously-skip-permissions.'
+    [[ "$OTHER_OPTS" -eq 0 ]] ||
+        die 1 '--validate-exec-opt-in-only cannot be combined with other options.'
+fi
+if [[ "$ALLOW_COMMAND_SET" -eq 1 || "$ALLOW_COMMAND_FILE_SET" -eq 1 || "$DANGEROUS" -eq 1 ]]; then
+    [[ "${ANTIGRAVITY_ALLOW_DANGEROUS:-}" == 1 ]] ||
+        die 1 '--allow-command, --allow-command-file and --dangerously-skip-permissions require the environment variable ANTIGRAVITY_ALLOW_DANGEROUS=1 on this invocation.'
+fi
+# Whitespace at either end (U+0020, NBSP, U+1680, U+2000-200A, U+2028/2029, U+202F, U+205F, U+3000) and
+# invisible/format characters anywhere (zero-width, bidi controls, invisible operators, BOM) and C1
+# controls are rejected. They are matched as literal UTF-8 byte sequences in the C locale (no locale
+# dependence; bracket ranges over bytes >= 0x80 are unreliable in some bash builds, so none are used).
+utf8_of() {
+    # utf8_of VAR CODEPOINT: store the UTF-8 bytes of a BMP code point in VAR.
+    local -n _out="$1"; local cp=$(( $2 )) fmt
+    if (( cp < 0x800 )); then
+        printf -v fmt '\\x%02x\\x%02x' $(( 0xC0 | (cp >> 6) )) $(( 0x80 | (cp & 0x3F) ))
+    else
+        printf -v fmt '\\x%02x\\x%02x\\x%02x' $(( 0xE0 | (cp >> 12) )) $(( 0x80 | ((cp >> 6) & 0x3F) )) $(( 0x80 | (cp & 0x3F) ))
+    fi
+    printf -v _out "$fmt"
+}
+valid_utf8() {
+    # Strict UTF-8 (RFC 3629) check of "$1", byte by byte in the C locale: rejects bytes 80-C1 and F5-FF as
+    # lead bytes, missing or surplus continuation bytes, overlong forms, surrogates (U+D800-DFFF) and > U+10FFFF.
+    local LC_ALL=C s="$1" i=0 n b need lo hi
+    n=${#s}
+    while (( i < n )); do
+        printf -v b '%d' "'${s:i:1}"; b=$(( b & 0xFF )); i=$(( i + 1 ))
+        if (( b < 0x80 )); then continue
+        elif (( b >= 0xC2 && b <= 0xDF )); then need=1; lo=0x80; hi=0xBF
+        elif (( b == 0xE0 )); then need=2; lo=0xA0; hi=0xBF
+        elif (( b == 0xED )); then need=2; lo=0x80; hi=0x9F
+        elif (( b >= 0xE1 && b <= 0xEF )); then need=2; lo=0x80; hi=0xBF
+        elif (( b == 0xF0 )); then need=3; lo=0x90; hi=0xBF
+        elif (( b == 0xF4 )); then need=3; lo=0x80; hi=0x8F
+        elif (( b >= 0xF1 && b <= 0xF3 )); then need=3; lo=0x80; hi=0xBF
+        else return 1; fi
+        while (( need > 0 )); do
+            (( i < n )) || return 1
+            printf -v b '%d' "'${s:i:1}"; b=$(( b & 0xFF )); i=$(( i + 1 ))
+            (( b >= lo && b <= hi )) || return 1
+            lo=0x80; hi=0xBF; need=$(( need - 1 ))
+        done
+    done
+    return 0
+}
+ALLOW_EDGE_SPACES=(' ')
+ALLOW_INVISIBLES=()
+ALLOW_C1=()
+build_allow_char_tables() {
+    local cp seq
+    for cp in 0xA0 0x1680 0x2000 0x2001 0x2002 0x2003 0x2004 0x2005 0x2006 0x2007 0x2008 0x2009 0x200A \
+              0x2028 0x2029 0x202F 0x205F 0x3000; do
+        utf8_of seq "$cp"; ALLOW_EDGE_SPACES+=("$seq")
+    done
+    for cp in 0x200B 0x200C 0x200D 0x200E 0x200F 0x202A 0x202B 0x202C 0x202D 0x202E \
+              0x2060 0x2061 0x2062 0x2063 0x2064 0x2066 0x2067 0x2068 0x2069 0xFEFF; do
+        utf8_of seq "$cp"; ALLOW_INVISIBLES+=("$seq")
+    done
+    for (( cp = 0x80; cp <= 0x9F; cp++ )); do
+        utf8_of seq "$cp"; ALLOW_C1+=("$seq")
+    done
+}
+if [[ "$ALLOW_COMMAND_SET" -eq 1 || "$ALLOW_COMMAND_FILE_SET" -eq 1 ]]; then build_allow_char_tables; fi
+add_allow_command() {
+    local value="$1" source="$2" len lower seq
+    local LC_ALL=C
+    len="${#value}"   # bytes, because of LC_ALL=C
+    [[ -n "$value" ]] || die 1 "Allowed command from $source is empty."
+    valid_utf8 "$value" || die 1 "Allowed command from $source is not valid UTF-8."
+    [[ "$value" != *[[:cntrl:]]* ]] ||
+        die 1 "Allowed command from $source contains a control character."
+    for seq in "${ALLOW_C1[@]}"; do
+        [[ "$value" != *"$seq"* ]] ||
+            die 1 "Allowed command from $source contains a control character."
+    done
+    for seq in "${ALLOW_INVISIBLES[@]}"; do
+        [[ "$value" != *"$seq"* ]] ||
+            die 1 "Allowed command from $source contains an invisible or formatting character."
+    done
+    for seq in "${ALLOW_EDGE_SPACES[@]}"; do
+        [[ "$value" != "$seq"* && "$value" != *"$seq" ]] ||
+            die 1 "Allowed command from $source has leading or trailing whitespace."
+    done
+    [[ "$value" != *'*'* ]] ||
+        die 1 "Allowed command from $source contains '*' (wildcards are not allowed)."
+    lower="${value,,}"
+    [[ "$lower" != regex:* ]] ||
+        die 1 "Allowed command from $source starts with 'regex:' (not allowed)."
+    [[ "$len" -le 1000 ]] ||
+        die 1 "Allowed command from $source is longer than 1000 bytes (UTF-8)."
+    [[ "${#ALLOW_COMMANDS[@]}" -lt 10 ]] ||
+        die 1 'At most 10 allowed commands are accepted.'
+    ALLOW_COMMANDS+=("$value")
+}
+if [[ "$ALLOW_COMMAND_SET" -eq 1 ]]; then add_allow_command "$ALLOW_COMMAND" '--allow-command'; fi
+if [[ "$ALLOW_COMMAND_FILE_SET" -eq 1 ]]; then
+    [[ -f "$ALLOW_COMMAND_FILE" ]] || die 1 "Allow command file not found: $ALLOW_COMMAND_FILE"
+    # A NUL byte ends `read -d ''` with status 0 (bash would otherwise drop it from the lines silently).
+    if IFS= read -r -d '' _allow_nul_probe <"$ALLOW_COMMAND_FILE"; then
+        die 1 "Allow command file contains a NUL byte: $ALLOW_COMMAND_FILE"
+    fi
+    allow_line_no=0
+    while IFS= read -r allow_line || [[ -n "$allow_line" ]]; do
+        allow_line_no=$((allow_line_no + 1))
+        # every line, blank ones included, must be valid UTF-8 (the whole file is checked, as in the ps1 wrapper)
+        valid_utf8 "$allow_line" || die 1 "Allow command file is not valid UTF-8 (line $allow_line_no): $ALLOW_COMMAND_FILE"
+        allow_line="${allow_line%$'\r'}"
+        if [[ "$allow_line_no" -eq 1 ]]; then allow_line="${allow_line#$'\xef\xbb\xbf'}"; fi
+        [[ -n "${allow_line//[ $'\t']/}" ]] || continue
+        add_allow_command "$allow_line" "--allow-command-file line $allow_line_no"
+    done <"$ALLOW_COMMAND_FILE"
+fi
+if [[ ( "$ALLOW_COMMAND_SET" -eq 1 || "$ALLOW_COMMAND_FILE_SET" -eq 1 || "$DANGEROUS" -eq 1 ) && ( -n "$SET_MODEL" || "$SHOW_MODEL" -eq 1 ) ]]; then
+    die 1 '--set-model and --show-model cannot be combined with --allow-command, --allow-command-file or --dangerously-skip-permissions.'
+fi
+# The key is only for this wrapper: agy and the commands it runs must not inherit it (they could re-run a wrapper).
+unset ANTIGRAVITY_ALLOW_DANGEROUS
+if [[ "$VALIDATE_EXEC_OPT_IN_ONLY" -eq 1 ]]; then exit 0; fi
 
 if [[ -n "$SET_MODEL" ]]; then
     validate_model "$SET_MODEL" '--set-model'
@@ -281,12 +435,24 @@ ARGS+=(--new-project --add-dir "$WORKDIR")
 # passed: it pins permissions.allow to empty so the user's allow list never applies (shell commands
 # are denied in every mode), and for "default" it also selects the mode (agy has no --mode value for
 # it). "accept-edits" additionally uses --mode.
-SETTINGS_JSON='{"permissions":{"allow":[]}}'
+# With --allow-command/--allow-command-file the allow list holds exactly those commands as command(<text>)
+# entries (exact match). JSON-escaping is done in pure bash: only \ and " need it because control
+# characters were rejected during validation (and there is no dependency on python/jq/node here).
+ALLOW_ITEMS=''
+for allow_cmd in "${ALLOW_COMMANDS[@]+"${ALLOW_COMMANDS[@]}"}"; do
+    allow_entry="command(${allow_cmd})"
+    allow_entry="${allow_entry//\\/\\\\}"
+    allow_entry="${allow_entry//\"/\\\"}"
+    [[ -z "$ALLOW_ITEMS" ]] || ALLOW_ITEMS+=','
+    ALLOW_ITEMS+="\"${allow_entry}\""
+done
+SETTINGS_JSON="{\"permissions\":{\"allow\":[${ALLOW_ITEMS}]}}"
 if [[ "$AGENT_MODE" == accept-edits ]]; then
     ARGS+=(--mode accept-edits)
 else
-    SETTINGS_JSON='{"agentMode":"","permissions":{"allow":[]}}'
+    SETTINGS_JSON="{\"agentMode\":\"\",\"permissions\":{\"allow\":[${ALLOW_ITEMS}]}}"
 fi
+[[ "$DANGEROUS" -eq 0 ]] || ARGS+=(--dangerously-skip-permissions)
 SETTINGS_FILE="$(mktemp "${TMPDIR:-/tmp}/antigravity_settings.XXXXXX")" ||
     die 1 'Unable to create temporary settings file.'
 printf '%s' "$SETTINGS_JSON" >"$SETTINGS_FILE" ||
@@ -294,8 +460,8 @@ printf '%s' "$SETTINGS_JSON" >"$SETTINGS_FILE" ||
 chmod 600 "$SETTINGS_FILE" 2>/dev/null || true
 ARGS+=(--settings "$SETTINGS_FILE")
 [[ -z "$MODEL" ]] || printf 'MODEL: %s\n' "$MODEL" >&2
-printf 'ANTIGRAVITY: workdir=%s timeout=%ss sandbox=%s agent_mode=%s kill_deadline=%ss drain_grace=%ss\n' \
-    "$WORKDIR" "$TIMEOUT" "$SANDBOX" "$AGENT_MODE" "$PARENT_TIMEOUT" "$KILL_GRACE" >&2
+printf 'ANTIGRAVITY: workdir=%s timeout=%ss sandbox=%s agent_mode=%s allow_commands=%s dangerous=%s kill_deadline=%ss drain_grace=%ss\n' \
+    "$WORKDIR" "$TIMEOUT" "$SANDBOX" "$AGENT_MODE" "${#ALLOW_COMMANDS[@]}" "$DANGEROUS" "$PARENT_TIMEOUT" "$KILL_GRACE" >&2
 
 # Probe once whether the available `timeout`/`gtimeout` binary supports `-k`/`--kill-after`: GNU
 # coreutils does, some minimal builds (e.g. busybox) do not. When supported, a lingering child that

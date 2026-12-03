@@ -689,6 +689,287 @@ try {
         if($r.Elapsed-gt 30){throw "took $($r.Elapsed)s"}
         if($r.Err-notmatch'stream drain cut after result \(agy exit'){throw "missing diagnostic: $($r.Err)"}
     }
+    # --- opt-in command execution (issue #34): the key env var is set only around a single call and always restored ---
+    function RunOpt($EnvValue, [string[]]$Arguments) {
+        $old=$env:ANTIGRAVITY_ALLOW_DANGEROUS
+        try {
+            if($null -eq $EnvValue){ Remove-Item Env:ANTIGRAVITY_ALLOW_DANGEROUS -ErrorAction SilentlyContinue } else { $env:ANTIGRAVITY_ALLOW_DANGEROUS=$EnvValue }
+            Remove-Item -LiteralPath $env:FAKE_ARGS -ErrorAction SilentlyContinue
+            return (Run (@("-Prompt","x","-WorkDir",$Work)+$Arguments))
+        } finally {
+            if($null -eq $old){ Remove-Item Env:ANTIGRAVITY_ALLOW_DANGEROUS -ErrorAction SilentlyContinue } else { $env:ANTIGRAVITY_ALLOW_DANGEROUS=$old }
+        }
+    }
+    function WriteAllowFile([string]$Name,[string]$Content) {
+        $p=Join-Path $Root $Name
+        [IO.File]::WriteAllText($p,$Content,(New-Object Text.UTF8Encoding($false)))
+        return $p
+    }
+    Case "opt-ins require ANTIGRAVITY_ALLOW_DANGEROUS=1 exactly" {
+        $env:FAKE_MODE="success"
+        $f=WriteAllowFile "allow_one.txt" "echo hi`n"
+        foreach($v in @($null,"0","true","11","yes")){
+            foreach($opt in @(@("-DangerouslySkipPermissions"),@("-AllowCommand","echo hi"),@("-AllowCommandFile",$f))){
+                $r=RunOpt $v $opt
+                if($r.Code-ne 1-or$r.Text-notmatch'\[ANTIGRAVITY_WRAPPER_ERROR\].*ANTIGRAVITY_ALLOW_DANGEROUS=1'){throw "env '$v' opt '$($opt -join ' ')' not rejected: $($r.Text)"}
+                if(Test-Path -LiteralPath $env:FAKE_ARGS){throw "agy was started (env '$v' opt '$($opt -join ' ')')"}
+            }
+        }
+    }
+    Case "default path does not look at ANTIGRAVITY_ALLOW_DANGEROUS" {
+        $env:FAKE_MODE="success"
+        foreach($v in @($null,"0","junk")){
+            $r=RunOpt $v @()
+            if($r.Code-ne 0){throw "env '$v': $($r.Text)"}
+            if((Get-Content $env:FAKE_ARGS -Encoding UTF8)-contains"--dangerously-skip-permissions"){throw "flag present by default"}
+            if($r.Text-notmatch'allow_commands=0 dangerous=0'){throw "missing info fields: $($r.Text)"}
+        }
+    }
+    Case "-DangerouslySkipPermissions passes agy flag and reports dangerous=1" {
+        $env:FAKE_MODE="success"; $copy=Join-Path $Root "settings_copy_dangerous.json"
+        Remove-Item -LiteralPath $copy -ErrorAction SilentlyContinue
+        $env:FAKE_SETTINGS_COPY=$copy
+        try { $r=RunOpt "1" @("-DangerouslySkipPermissions") } finally { Remove-Item Env:FAKE_SETTINGS_COPY -ErrorAction SilentlyContinue }
+        if($r.Code-ne 0){throw $r.Text}
+        if((Get-Content $env:FAKE_ARGS -Encoding UTF8)-notcontains"--dangerously-skip-permissions"){throw "flag missing from argv"}
+        if([IO.File]::ReadAllText($copy)-ne '{"agentMode":"","permissions":{"allow":[]}}'){throw "settings changed: $([IO.File]::ReadAllText($copy))"}
+        if($r.Text-notmatch'allow_commands=0 dangerous=1'){throw "missing info fields: $($r.Text)"}
+        $r=RunOpt "1" @("-AllowCommand","echo hi")
+        if($r.Code-ne 0){throw $r.Text}
+        if((Get-Content $env:FAKE_ARGS -Encoding UTF8)-contains"--dangerously-skip-permissions"){throw "flag present without -DangerouslySkipPermissions"}
+        if($r.Text-notmatch'allow_commands=1 dangerous=0'){throw "missing info fields: $($r.Text)"}
+    }
+    Case "allow command validation rejects bad commands without starting agy" {
+        $env:FAKE_MODE="success"
+        $bad=@("a`nb","a`tb","a*b",'regex:^ls$',"REGEX:x"," ls","ls ",("a"*1001))
+        foreach($c in $bad){
+            $r=RunOpt "1" @("-AllowCommand",$c)
+            if($r.Code-ne 1-or$r.Text-notmatch'\[ANTIGRAVITY_WRAPPER_ERROR\]\s+Allowed command'){throw "not rejected ('$($c.Length) chars'): $($r.Text)"}
+            if(Test-Path -LiteralPath $env:FAKE_ARGS){throw "agy was started"}
+        }
+        foreach($line in @("a$([char]1)b","a$([char]0x7f)b","a`tb","a$([char]0x85)b","a*b","regex:x","x ")){
+            $f=WriteAllowFile "allow_badline.txt" "ok one`n$line`n"
+            $r=RunOpt "1" @("-AllowCommandFile",$f)
+            if($r.Code-ne 1-or$r.Text-notmatch'\[ANTIGRAVITY_WRAPPER_ERROR\]\s+Allowed command.*line 2'){throw "line not rejected: $($r.Text)"}
+            if(Test-Path -LiteralPath $env:FAKE_ARGS){throw "agy was started"}
+        }
+        # empty text is rejected too (a whitespace-only file line is ignored instead)
+        $r=RunOpt "1" @("-AllowCommand","")
+        if($r.Code-ne 1){throw "empty -AllowCommand not rejected: $($r.Text)"}
+        if(Test-Path -LiteralPath $env:FAKE_ARGS){throw "agy was started"}
+        # accepted: 1000 bytes, parentheses and quotes (via file, to stay clear of PS 5.1 argument quoting)
+        $f=WriteAllowFile "allow_ok.txt" ((("a"*1000)+"`n")+'python -c "print(6+7)"'+"`n"+"echo 'a (b)'")
+        $r=RunOpt "1" @("-AllowCommandFile",$f)
+        if($r.Code-ne 0){throw $r.Text}
+    }
+    Case "allow command count limit and file errors" {
+        $env:FAKE_MODE="success"
+        $f11=WriteAllowFile "allow_11.txt" ((1..11 | ForEach-Object { "cmd $_" }) -join "`n")
+        $f10=WriteAllowFile "allow_10.txt" ((1..10 | ForEach-Object { "cmd $_" }) -join "`n")
+        $r=RunOpt "1" @("-AllowCommandFile",$f11)
+        if($r.Code-ne 1-or$r.Text-notmatch'At most 10'){throw "11 not rejected: $($r.Text)"}
+        $r=RunOpt "1" @("-AllowCommandFile",$f10)
+        if($r.Code-ne 0){throw "10 rejected: $($r.Text)"}
+        $r=RunOpt "1" @("-AllowCommandFile",$f10,"-AllowCommand","one more")
+        if($r.Code-ne 1-or$r.Text-notmatch'At most 10'){throw "10+1 not rejected: $($r.Text)"}
+        if(Test-Path -LiteralPath $env:FAKE_ARGS){throw "agy was started"}
+        $r=RunOpt "1" @("-AllowCommandFile",(Join-Path $Root "no_such_allow_file.txt"))
+        if($r.Code-ne 1-or$r.Text-notmatch'Allow command file not found'){throw "missing file: $($r.Text)"}
+        if(Test-Path -LiteralPath $env:FAKE_ARGS){throw "agy was started"}
+    }
+    Case "rejected allow command leaves no temporary files" {
+        $env:FAKE_MODE="success"
+        $tmp=Join-Path $Root "allow-temp"; New-Item -ItemType Directory -Path $tmp|Out-Null
+        $previousTemp=$env:TEMP
+        try {
+            $env:TEMP=$tmp
+            $r=RunOpt "1" @("-AllowCommand","a*b")
+            if($r.Code-ne 1){throw $r.Text}
+            $r=RunOpt $null @("-AllowCommand","ok")
+            if($r.Code-ne 1){throw $r.Text}
+            if(@(Get-ChildItem -LiteralPath $tmp -Force).Count){throw "temporary files leaked: $((Get-ChildItem -LiteralPath $tmp -Force).Name -join ',')"}
+        } finally { $env:TEMP=$previousTemp }
+    }
+    Case "allow commands are JSON-escaped into allow for default and accept-edits" {
+        $env:FAKE_MODE="success"; $copy=Join-Path $Root "settings_copy_allow.json"
+        $content=([string][char]0xFEFF)+"ls -la`r`n`r`n  `r`n"+'echo "q" C:\tmp\x (a)'+"`r`n"+"last no newline"
+        $f=WriteAllowFile "allow_mixed.txt" $content
+        $env:FAKE_SETTINGS_COPY=$copy
+        try {
+            Remove-Item -LiteralPath $copy -ErrorAction SilentlyContinue
+            $r=RunOpt "1" @("-AllowCommand","git status","-AllowCommandFile",$f)
+            if($r.Code-ne 0){throw $r.Text}
+            $want='{"agentMode":"","permissions":{"allow":["command(git status)","command(ls -la)","command(echo \"q\" C:\\tmp\\x (a))","command(last no newline)"]}}'
+            $got=[IO.File]::ReadAllText($copy)
+            if($got-cne $want){throw "default settings mismatch: $got"}
+            $bytes=[IO.File]::ReadAllBytes($copy); if($bytes[0]-eq 0xEF){throw "settings file must not have BOM"}
+            if($r.Text-notmatch'allow_commands=4 dangerous=0'){throw "missing info fields: $($r.Text)"}
+            Remove-Item -LiteralPath $copy -ErrorAction SilentlyContinue
+            $r=RunOpt "1" @("-AgentMode","accept-edits","-AllowCommand","git status","-AllowCommandFile",$f)
+            if($r.Code-ne 0){throw $r.Text}
+            $want='{"permissions":{"allow":["command(git status)","command(ls -la)","command(echo \"q\" C:\\tmp\\x (a))","command(last no newline)"]}}'
+            $got=[IO.File]::ReadAllText($copy)
+            if($got-cne $want){throw "accept-edits settings mismatch: $got"}
+            if($r.Text-notmatch'agent_mode=accept-edits allow_commands=4 dangerous=0'){throw "missing info fields: $($r.Text)"}
+        } finally { Remove-Item Env:FAKE_SETTINGS_COPY -ErrorAction SilentlyContinue }
+    }
+    function RunVO($EnvValue, [string[]]$Arguments) {
+        # runs the wrapper with exactly the given arguments (the validate-only mode accepts no prompt/workdir)
+        $old=$env:ANTIGRAVITY_ALLOW_DANGEROUS
+        try {
+            if($null -eq $EnvValue){ Remove-Item Env:ANTIGRAVITY_ALLOW_DANGEROUS -ErrorAction SilentlyContinue } else { $env:ANTIGRAVITY_ALLOW_DANGEROUS=$EnvValue }
+            Remove-Item -LiteralPath $env:FAKE_ARGS -ErrorAction SilentlyContinue
+            return (Run $Arguments)
+        } finally {
+            if($null -eq $old){ Remove-Item Env:ANTIGRAVITY_ALLOW_DANGEROUS -ErrorAction SilentlyContinue } else { $env:ANTIGRAVITY_ALLOW_DANGEROUS=$old }
+        }
+    }
+    function ValidateOnly($Lines,[string]$Name="allow_vo.txt") {
+        # -ValidateExecOptInOnly with the given file lines (internal mode: validation only, nothing is created)
+        $f=WriteAllowFile $Name (($Lines -join "`n")+"`n")
+        return (RunVO "1" @("-AllowCommandFile",$f,"-ValidateExecOptInOnly"))
+    }
+    Case "unicode whitespace at the ends, invisible characters and C1 controls" {
+        $env:FAKE_MODE="success"
+        $edge=@(0xA0,0x1680)+(0x2000..0x200A)+@(0x2028,0x2029,0x202F,0x205F,0x3000)
+        $invisible=(0x200B..0x200F)+(0x202A..0x202E)+(0x2060..0x2064)+(0x2066..0x2069)+@(0xFEFF)
+        $fine=@(0x2010,0x2065,0xE9,0xA1,0x3042,0x1F600)
+        foreach($cp in $edge){
+            $ch=[char]::ConvertFromUtf32($cp)
+            foreach($v in @("a$ch","${ch}a")){
+                $r=ValidateOnly @($v)
+                if($r.Code-ne 1-or$r.Text-notmatch'leading or trailing whitespace'){throw ("edge U+{0:X4} not rejected: {1}" -f $cp,$r.Text)}
+            }
+        }
+        $inner=@($edge | ForEach-Object { "a$([char]::ConvertFromUtf32($_))b" })
+        $r=ValidateOnly $inner[0..8] "allow_inner1.txt"; if($r.Code-ne 0){throw "inner edge chars rejected: $($r.Text)"}
+        $r=ValidateOnly $inner[9..17] "allow_inner2.txt"; if($r.Code-ne 0){throw "inner edge chars rejected: $($r.Text)"}
+        foreach($cp in ($invisible+(0x80..0x9F))){
+            $r=ValidateOnly @("a$([char]::ConvertFromUtf32($cp))b")
+            if($r.Code-ne 1-or$r.Text-notmatch'invisible or formatting|control character'){throw ("invisible/C1 U+{0:X4} not rejected: {1}" -f $cp,$r.Text)}
+        }
+        $r=ValidateOnly @($fine | ForEach-Object { "a$([char]::ConvertFromUtf32($_))b" }); if($r.Code-ne 0){throw "ordinary non-ASCII rejected: $($r.Text)"}
+        $r=ValidateOnly @($fine | ForEach-Object { [char]::ConvertFromUtf32($_) }) "allow_fine2.txt"; if($r.Code-ne 0){throw "ordinary non-ASCII alone rejected: $($r.Text)"}
+        # BOM: dropped on the first file line, rejected anywhere else; a line of only NBSP is not a blank line
+        $f=WriteAllowFile "allow_bom_first.txt" (([string][char]0xFEFF)+"ls`n"); $r=RunVO "1" @("-AllowCommandFile",$f,"-ValidateExecOptInOnly")
+        if($r.Code-ne 0){throw "first-line BOM rejected: $($r.Text)"}
+        $f=WriteAllowFile "allow_bom_second.txt" ("ls`n"+[char]0xFEFF+"ls`n"); $r=RunVO "1" @("-AllowCommandFile",$f,"-ValidateExecOptInOnly")
+        if($r.Code-ne 1){throw "inner BOM accepted"}
+        $f=WriteAllowFile "allow_nbsp_line.txt" ("ls`n"+[char]0xA0+"`n"); $r=RunVO "1" @("-AllowCommandFile",$f,"-ValidateExecOptInOnly")
+        if($r.Code-ne 1){throw "NBSP-only line treated as blank"}
+    }
+    Case "allow command length is counted in UTF-8 bytes" {
+        $env:FAKE_MODE="success"
+        $ja=[string][char]0x3042; $emoji=[char]::ConvertFromUtf32(0x1F600)
+        $ok=@(("a"*1000),($ja*333),(($ja*333)+"a"),($emoji*250))
+        $bad=@(("a"*1001),(($ja*333)+"aa"),($ja*334),($emoji*251),(($emoji*249)+($ja*2)+"a"))
+        foreach($v in $ok){ $r=ValidateOnly @($v); if($r.Code-ne 0){throw "rejected at the limit ($([Text.Encoding]::UTF8.GetByteCount($v)) bytes): $($r.Text)"} }
+        foreach($v in $bad){
+            $r=ValidateOnly @($v)
+            if($r.Code-ne 1-or$r.Text-notmatch'1000 bytes'){throw "accepted over the limit ($([Text.Encoding]::UTF8.GetByteCount($v)) bytes): $($r.Text)"}
+        }
+        $r=RunVO "1" @("-AllowCommand",("a"*1001),"-ValidateExecOptInOnly")
+        if($r.Code-ne 1){throw "-AllowCommand 1001 accepted"}
+    }
+    Case "opt-in validation runs before -SetModel and -ShowModel" {
+        $env:FAKE_MODE="success"
+        Remove-Item -LiteralPath $env:ANTIGRAVITY_WRAPPER_CONFIG -ErrorAction SilentlyContinue
+        $f=WriteAllowFile "allow_one.txt" "echo hi`n"
+        foreach($m in @(@("-ShowModel"),@("-SetModel","some/model"))){
+            foreach($opt in @(@("-AllowCommand","ok"),@("-DangerouslySkipPermissions"),@("-AllowCommandFile",$f),@("-AllowCommand","a*b"))){
+                foreach($key in @($null,"1")){
+                    $r=RunOpt $key ($m+$opt)
+                    if($r.Code-ne 1-or$r.Text-notmatch'\[ANTIGRAVITY_WRAPPER_ERROR\]'){throw "not rejected ($($m -join ' ') $($opt -join ' ') key=$key): $($r.Text)"}
+                    if(Test-Path -LiteralPath $env:ANTIGRAVITY_WRAPPER_CONFIG){throw "config written ($($m -join ' ') $($opt -join ' '))"}
+                    if(Test-Path -LiteralPath $env:FAKE_ARGS){throw "agy started"}
+                }
+            }
+        }
+        $r=RunOpt $null @("-ShowModel","-AllowCommand","ok"); if($r.Text-notmatch'ANTIGRAVITY_ALLOW_DANGEROUS=1'){throw "no-key message expected: $($r.Text)"}
+        $r=RunOpt "1" @("-ShowModel","-AllowCommand","ok"); if($r.Text-notmatch'cannot be combined'){throw "combination message expected: $($r.Text)"}
+        $r=RunOpt "1" @("-ShowModel","-AllowCommand","a*b"); if($r.Text-notmatch'wildcards'){throw "validation message expected: $($r.Text)"}
+        $r=Run @("-ShowModel"); if($r.Code-ne 0){throw "plain -ShowModel broken: $($r.Text)"}
+    }
+    Case "-ValidateExecOptInOnly creates nothing and starts no agy" {
+        $env:FAKE_MODE="success"
+        $tmp=Join-Path $Root "vo-temp"; New-Item -ItemType Directory -Path $tmp|Out-Null
+        $previousTemp=$env:TEMP
+        try {
+            $env:TEMP=$tmp
+            $r=RunVO "1" @("-AllowCommand","ok","-DangerouslySkipPermissions","-ValidateExecOptInOnly")
+            if($r.Code-ne 0-or$r.Text.Trim()){throw "unexpected: $($r.Code) $($r.Text)"}
+            $r=RunVO "1" @("-AllowCommand","a*b","-ValidateExecOptInOnly"); if($r.Code-ne 1){throw "violation accepted"}
+            $r=RunVO $null @("-AllowCommand","ok","-ValidateExecOptInOnly"); if($r.Code-ne 1-or$r.Text-notmatch'ANTIGRAVITY_ALLOW_DANGEROUS=1'){throw "key not required: $($r.Text)"}
+            if(@(Get-ChildItem -LiteralPath $tmp -Force).Count){throw "temporary files created"}
+            if(Test-Path -LiteralPath $env:FAKE_ARGS){throw "agy started"}
+        } finally { $env:TEMP=$previousTemp }
+    }
+    Case "-DangerouslySkipPermissions given twice is rejected" {
+        $env:FAKE_MODE="success"
+        $r=RunOpt "1" @("-DangerouslySkipPermissions","-DangerouslySkipPermissions")
+        if($r.Code-eq 0){throw "accepted twice: $($r.Text)"}
+        if(Test-Path -LiteralPath $env:FAKE_ARGS){throw "agy started"}
+    }
+    Case "allow commands and dangerous together" {
+        $env:FAKE_MODE="success"; $copy=Join-Path $Root "settings_copy_both.json"
+        Remove-Item -LiteralPath $copy -ErrorAction SilentlyContinue
+        $env:FAKE_SETTINGS_COPY=$copy
+        try { $r=RunOpt "1" @("-AllowCommand","echo hi","-DangerouslySkipPermissions") } finally { Remove-Item Env:FAKE_SETTINGS_COPY -ErrorAction SilentlyContinue }
+        if($r.Code-ne 0){throw $r.Text}
+        if((Get-Content $env:FAKE_ARGS -Encoding UTF8)-notcontains"--dangerously-skip-permissions"){throw "flag missing"}
+        if([IO.File]::ReadAllText($copy)-cne '{"agentMode":"","permissions":{"allow":["command(echo hi)"]}}'){throw "settings mismatch: $([IO.File]::ReadAllText($copy))"}
+        if($r.Text-notmatch'allow_commands=1 dangerous=1'){throw "info line: $($r.Text)"}
+    }
+    Case "allow command file must be valid UTF-8 (strict decoding, no U+FFFD replacement)" {
+        $env:FAKE_MODE="success"
+        $enc=New-Object Text.UTF8Encoding($false)
+        $head=$enc.GetBytes("ls`n")
+        $badSeqs=@(@(0xC3),@(0x80),@(0xC0,0x80),@(0xC1,0xBF),@(0xE0,0x80,0x80),@(0xED,0xA0,0x80),@(0xF4,0x90,0x80,0x80),@(0xF5,0x80,0x80,0x80),@(0xFF),@(0xE3,0x81),@(0x61,0xE3,0x81,0x82,0x82))
+        $i=0
+        foreach($bad in $badSeqs){
+            $i++
+            $p=Join-Path $Root "allow_badutf8_$i.txt"
+            [IO.File]::WriteAllBytes($p,[byte[]]($head+[byte[]]$bad+[byte[]]@(0x0A)))
+            $r=RunVO "1" @("-AllowCommandFile",$p,"-ValidateExecOptInOnly")
+            if($r.Code-ne 1-or$r.Text-notmatch'not valid UTF-8'){throw "invalid UTF-8 #$i accepted: $($r.Code) $($r.Text)"}
+            # also on an otherwise blank line
+            [IO.File]::WriteAllBytes($p,[byte[]]($head+[byte[]]@(0x20)+[byte[]]$bad+[byte[]]@(0x0A)))
+            $r=RunVO "1" @("-AllowCommandFile",$p,"-ValidateExecOptInOnly")
+            if($r.Code-ne 1){throw "invalid UTF-8 #$i (blank-ish line) accepted: $($r.Text)"}
+        }
+        $p=Join-Path $Root "allow_utf8_ok.txt"
+        [IO.File]::WriteAllText($p,("ls`n"+[string][char]0x3042+[char]::ConvertFromUtf32(0x1F600)+[char]0xE9+"`n"),$enc)
+        $r=RunVO "1" @("-AllowCommandFile",$p,"-ValidateExecOptInOnly"); if($r.Code-ne 0){throw "valid UTF-8 rejected: $($r.Text)"}
+        # a lone CR stays in the line and is rejected as a control character; a NUL byte is rejected too
+        [IO.File]::WriteAllBytes($p,[byte[]]@(0x61,0x0D,0x62,0x0A))
+        $r=RunVO "1" @("-AllowCommandFile",$p,"-ValidateExecOptInOnly"); if($r.Code-ne 1-or$r.Text-notmatch'control character'){throw "lone CR accepted: $($r.Text)"}
+        [IO.File]::WriteAllBytes($p,[byte[]]@(0x61,0x00,0x62,0x0A))
+        $r=RunVO "1" @("-AllowCommandFile",$p,"-ValidateExecOptInOnly"); if($r.Code-ne 1){throw "NUL accepted: $($r.Text)"}
+    }
+    Case "-ValidateExecOptInOnly needs an opt-in and refuses other options" {
+        $env:FAKE_MODE="success"
+        $r=RunVO "1" @("-ValidateExecOptInOnly"); if($r.Code-ne 1-or$r.Text-notmatch'requires'){throw "bare mode accepted: $($r.Text)"}
+        $pf=WriteAllowFile "vo_prompt.txt" "hi"
+        $others=@(@("-Prompt","x"),@("-PromptFile",$pf),@("-ContextFile",$pf),@("-Attachment",$pf),@("-AttachmentList",$pf),@("-WorkDir",$Work),@("-AgentMode","accept-edits"),@("-Model","m"),@("-Timeout","5"),@("-ShowModel"),@("-SetModel","some/model"))
+        foreach($o in $others){
+            $r=RunVO "1" (@("-AllowCommand","ok","-ValidateExecOptInOnly")+$o)
+            if($r.Code-ne 1-or$r.Text-notmatch'cannot be combined with other options'){throw "combined with $($o -join ' ') accepted: $($r.Code) $($r.Text)"}
+        }
+        $r=RunVO "1" @("-DangerouslySkipPermissions","-ValidateExecOptInOnly"); if($r.Code-ne 0){throw "dangerous only rejected: $($r.Text)"}
+    }
+    Case "the key is not passed on to agy (also through the cmd.exe path)" {
+        $env:FAKE_MODE="success"; $envFile=Join-Path $Root "env_seen.txt"; $env:FAKE_ENV_FILE=$envFile
+        try {
+            foreach($opt in @(@("-AllowCommand","echo hi"),@("-DangerouslySkipPermissions"))){
+                Remove-Item -LiteralPath $envFile -ErrorAction SilentlyContinue
+                $r=RunOpt "1" $opt
+                if($r.Code-ne 0){throw $r.Text}
+                if(-not (Test-Path -LiteralPath $envFile)){throw "fake agy did not record its environment"}
+                $seen=[IO.File]::ReadAllText($envFile)
+                if($seen-ne "<unset>"){throw "agy inherited ANTIGRAVITY_ALLOW_DANGEROUS='$seen'"}
+            }
+        } finally { Remove-Item Env:FAKE_ENV_FILE -ErrorAction SilentlyContinue }
+    }
     Case "exit drain grace env validation" {
         $env:FAKE_MODE="success"
         foreach($g in @("abc","-1","3601","08")){

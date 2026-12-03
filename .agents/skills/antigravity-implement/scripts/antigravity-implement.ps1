@@ -7,11 +7,256 @@
     [int]$Timeout = 600,
     [string]$Session = "",
     [switch]$CloseSession,
-    [switch]$AdoptChanges
+    [switch]$AdoptChanges,
+    [string]$AllowCommand = "",
+    [string]$AllowCommandFile = "",
+    [switch]$DangerouslySkipPermissions
 )
 [Console]::OutputEncoding = New-Object Text.UTF8Encoding($false)
 $OutputEncoding = [Console]::OutputEncoding
+function Remove-AllowTemp {
+    if ($script:allowTemp) { Remove-Item -LiteralPath $script:allowTemp -Force -ErrorAction SilentlyContinue; $script:allowTemp = "" }
+}
+# Git execution guard: a file change under .git (config, config.worktree, commondir, hooks/*) can make the
+# next git command run arbitrary code (core.fsmonitor, core.pager, diff.external, hooks ...). So the state of
+# these files is recorded before agy starts, and after agy exits it is compared by reading the files directly,
+# before any git command runs. This code never calls git.
+# Record format (one entry per path, identical in antigravity-implement.sh):
+#   file <sha256 of the content>      a regular file (read through the entry itself)
+#   symlink <link target string>      a symbolic link or any other reparse point (junction ...): never followed,
+#                                     a link to a directory is one entry and is not descended into
+#   other                             a device or anything else that is not a regular file: only the kind, never opened
+# Directories are descended into (except links); a hooks directory that is itself a link is one entry.
+# Any failure to list, open, hash or resolve something throws; the callers stop without running git.
+function Get-GuardEntry([string]$Path) {
+    $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+    if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+        $t = $item.Target
+        if ($null -eq $t) { return "symlink (reparse point, target unavailable: $($item.LinkType))" }
+        return "symlink " + (@($t) -join ";")
+    }
+    if ($item.PSIsContainer) { throw "unexpected directory: $Path" }
+    if ($item.Attributes -band [IO.FileAttributes]::Device) { return "other" }   # only the kind, never opened
+    $fs = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+    try {
+        $sha = [Security.Cryptography.SHA256]::Create()
+        try { $h = ([BitConverter]::ToString($sha.ComputeHash($fs))).Replace("-", "").ToLowerInvariant() } finally { $sha.Dispose() }
+    } finally { $fs.Dispose() }
+    if ($h.Length -ne 64) { throw "hash failed: $Path" }
+    return "file $h"
+}
+function Test-GuardExists([string]$Path) {
+    try { $null = Get-Item -LiteralPath $Path -Force -ErrorAction Stop; return $true }
+    catch [Management.Automation.ItemNotFoundException] { return $false }
+}
+function Resolve-GuardDir([string]$Base, [string]$P) {
+    if (-not [IO.Path]::IsPathRooted($P)) { $P = Join-Path $Base $P }
+    return [IO.Path]::GetFullPath($P)
+}
+function Add-GuardTree([hashtable]$State, [string]$Dir) {
+    foreach ($item in @(Get-ChildItem -LiteralPath $Dir -Force -ErrorAction Stop)) {
+        if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or -not $item.PSIsContainer) {
+            $State[$item.FullName] = Get-GuardEntry $item.FullName
+        } else { Add-GuardTree $State $item.FullName }
+    }
+}
+# --- config include following (git's include.path / includeIf.<condition>.path), parsed without git ---
+# The parser mirrors git's config.c (and the one in antigravity-implement.sh): case-insensitive section and
+# variable names, "..." subsections, quoted values with \n \t \b \\ \" escapes, ; and # comments,
+# backslash-newline continuation, CRLF, leading BOM. Anything it cannot parse, and anything it cannot resolve
+# (~user/, %(prefix)/, empty paths, a directory as the target, nesting deeper than 10, a cycle), is a failure:
+# the guard stops instead of guessing. Conditions of includeIf are never evaluated: every target is followed.
+function Test-GuardSpace([char]$C) { return ($C -eq ' ' -or $C -eq "`t" -or $C -eq "`n" -or $C -eq "`r") }
+function Get-GuardConfigIncludes([string]$T) {
+    $n = $T.Length; $i = 0; $isinc = $false
+    $result = New-Object Collections.Generic.List[string]
+    while ($i -lt $n) {
+        $c = $T[$i]
+        if (Test-GuardSpace $c) { $i++; continue }
+        if ($c -eq '#' -or $c -eq ';') { while ($i -lt $n -and $T[$i] -ne "`n") { $i++ }; continue }
+        if ($c -eq '[') {
+            $i++; $sec = ""
+            while ($true) {
+                if ($i -ge $n) { throw "unterminated section header" }
+                $c = $T[$i]; $i++
+                if ($c -eq ']') { break }
+                if (Test-GuardSpace $c) {
+                    if ($c -eq "`n") { throw "bad section header" }
+                    while ($true) {
+                        if ($i -ge $n) { throw "bad section header" }
+                        $c = $T[$i]; $i++
+                        if ($c -eq "`n") { throw "bad section header" }
+                        if (-not (Test-GuardSpace $c)) { break }
+                    }
+                    if ($c -ne '"') { throw "bad section header" }
+                    while ($true) {
+                        if ($i -ge $n) { throw "bad section header" }
+                        $c = $T[$i]; $i++
+                        if ($c -eq "`n") { throw "bad section header" }
+                        if ($c -eq '"') { break }
+                        if ($c -eq '\') {
+                            if ($i -ge $n) { throw "bad section header" }
+                            $c = $T[$i]; $i++
+                            if ($c -eq "`n") { throw "bad section header" }
+                        }
+                    }
+                    if ($i -ge $n -or $T[$i] -ne ']') { throw "bad section header" }
+                    $i++; break
+                }
+                if ($c -cmatch '^[a-zA-Z0-9.\-]$') { $sec += $c } else { throw "bad section header" }
+            }
+            $sec = $sec.ToLowerInvariant(); $first = $sec.Split('.')[0]
+            $isinc = ($first -eq "include" -or $first -eq "includeif")
+            continue
+        }
+        if ($c -cnotmatch '^[a-zA-Z]$') { throw "bad config line" }
+        $name = ""
+        while ($i -lt $n -and $T[$i] -cmatch '^[a-zA-Z0-9\-]$') { $name += $T[$i]; $i++ }
+        $name = $name.ToLowerInvariant()
+        while ($i -lt $n -and ($T[$i] -eq ' ' -or $T[$i] -eq "`t")) { $i++ }
+        if ($i -ge $n -or $T[$i] -eq "`n") {
+            if ($isinc -and $name -eq "path") { throw "include path without a value" }
+            continue
+        }
+        if ($T[$i] -ne '=') { throw "bad config line" }
+        $i++
+        $val = New-Object Text.StringBuilder; $quote = $false; $space = 0; $comment = $false
+        while ($true) {
+            if ($i -ge $n) { $c = "`n" } else { $c = $T[$i]; $i++ }
+            if ($c -eq "`n") { if ($quote) { throw "unterminated quote" }; break }
+            if ($comment) { continue }
+            if (-not $quote -and (Test-GuardSpace $c)) { if ($val.Length -gt 0) { $space++ }; continue }
+            if (-not $quote -and ($c -eq ';' -or $c -eq '#')) { $comment = $true; continue }
+            while ($space -gt 0) { [void]$val.Append(' '); $space-- }
+            if ($c -eq '\') {
+                if ($i -ge $n) { $c = "`n" } else { $c = $T[$i]; $i++ }
+                switch -CaseSensitive ([string]$c) {
+                    "`n" { }
+                    "t" { [void]$val.Append("`t") }
+                    "b" { [void]$val.Append([char]8) }
+                    "n" { [void]$val.Append("`n") }
+                    "\" { [void]$val.Append('\') }
+                    '"' { [void]$val.Append('"') }
+                    default { throw "invalid escape sequence" }
+                }
+                continue
+            }
+            if ($c -eq '"') { $quote = -not $quote; continue }
+            [void]$val.Append($c)
+        }
+        if ($isinc -and $name -eq "path") { $result.Add($val.ToString()) }
+    }
+    return ,@($result)
+}
+function Resolve-GuardInclude([string]$Value, [string]$From) {
+    if (-not $Value) { throw "empty include path" }
+    if ($Value.StartsWith("~/")) {
+        $home_ = $env:HOME; if (-not $home_) { $home_ = $env:USERPROFILE }
+        if (-not $home_) { throw "no home directory for include path $Value" }
+        return [IO.Path]::GetFullPath((Join-Path $home_ $Value.Substring(2)))
+    }
+    if ($Value.StartsWith("~")) { throw "unsupported include path (~user): $Value" }
+    if ($Value.StartsWith("%(prefix)/")) { throw "unsupported include path (%(prefix)): $Value" }
+    $p = $Value.Replace("/", "\")
+    if (-not [IO.Path]::IsPathRooted($p)) { $p = Join-Path (Split-Path -Parent $From) $p }
+    return [IO.Path]::GetFullPath($p)
+}
+function Get-GuardContentEntry([string]$Path) {
+    $fs = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+    try {
+        $sha = [Security.Cryptography.SHA256]::Create()
+        try { $h = ([BitConverter]::ToString($sha.ComputeHash($fs))).Replace("-", "").ToLowerInvariant() } finally { $sha.Dispose() }
+    } finally { $fs.Dispose() }
+    return "file $h"
+}
+function Add-GuardConfig([hashtable]$State, [string]$File, [int]$Depth, [hashtable]$Ctx) {
+    # parses an already recorded config file and records every include target
+    if ($Depth -gt 10) { throw "config include nesting is deeper than 10 at $File" }
+    if ($Ctx.Stack.ContainsKey($File)) { throw "config include cycle at $File" }
+    if ($Ctx.Done.ContainsKey($File)) { return }
+    $Ctx.Stack[$File] = $true
+    $bytes = [IO.File]::ReadAllBytes($File)
+    $text = (New-Object Text.UTF8Encoding($false)).GetString($bytes).Replace("`r`n", "`n")
+    if ($text.Length -gt 0 -and $text[0] -eq [char]0xFEFF) { $text = $text.Substring(1) }
+    try { $incs = Get-GuardConfigIncludes $text } catch { throw "cannot parse config file ${File}: $($_.Exception.Message)" }
+    foreach ($v in $incs) {
+        try { $target = Resolve-GuardInclude $v $File } catch { throw "cannot resolve include path '$v' in ${File}: $($_.Exception.Message)" }
+        $item = $null
+        try { $item = Get-Item -LiteralPath $target -Force -ErrorAction Stop } catch [Management.Automation.ItemNotFoundException] { }
+        if ($null -eq $item) { $State[$target] = "missing"; continue }
+        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            $State[$target] = Get-GuardEntry $target
+            $through = $null
+            try { $through = Get-Item -LiteralPath $target -ErrorAction Stop } catch { }
+            if ($null -eq $through -or -not (Test-Path -LiteralPath $target)) { $State["$target (link content)"] = "missing"; continue }
+            if ($through.PSIsContainer) { throw "included path is not a file: $target" }
+            $State["$target (link content)"] = Get-GuardContentEntry $target
+            Add-GuardConfig $State $target ($Depth + 1) $Ctx
+        } elseif ($item.PSIsContainer) {
+            throw "included path is not a file: $target"
+        } else {
+            $State[$target] = Get-GuardEntry $target
+            Add-GuardConfig $State $target ($Depth + 1) $Ctx
+        }
+    }
+    $Ctx.Stack.Remove($File)
+    $Ctx.Done[$File] = $true
+}
+function Get-GitGuardState([string]$Root) {
+    $state = @{}
+    $guardCtx = @{ Stack = @{}; Done = @{} }
+    $dotGit = Join-Path $Root ".git"
+    $gitDir = $dotGit
+    $di = Get-Item -LiteralPath $dotGit -Force -ErrorAction Stop
+    if (-not $di.PSIsContainer) {
+        $state["$dotGit (gitdir file)"] = Get-GuardEntry $dotGit
+        $text = [IO.File]::ReadAllText($dotGit)
+        if ($text -notmatch '(?m)^gitdir:\s*(.+?)\s*$') { throw ".git file has no gitdir line" }
+        $gitDir = Resolve-GuardDir $Root $matches[1]
+        if (-not (Test-Path -LiteralPath $gitDir -PathType Container)) { throw "gitdir not found: $gitDir" }
+    }
+    $common = $gitDir
+    $commonFile = Join-Path $gitDir "commondir"
+    if (Test-GuardExists $commonFile) {
+        $state[$commonFile] = Get-GuardEntry $commonFile
+        $c = ([IO.File]::ReadAllText($commonFile)).Trim()
+        if (-not $c) { throw "commondir is empty: $commonFile" }
+        $common = Resolve-GuardDir $gitDir $c
+        if (-not (Test-Path -LiteralPath $common -PathType Container)) { throw "commondir target not found: $common" }
+    }
+    foreach ($dir in @($common, $gitDir) | Select-Object -Unique) {
+        foreach ($name in @("config", "config.worktree")) {
+            $f = Join-Path $dir $name
+            if (Test-GuardExists $f) {
+                $state[$f] = Get-GuardEntry $f
+                Add-GuardConfig $state ([IO.Path]::GetFullPath($f)) 0 $guardCtx   # follow include.path / includeIf.*.path
+            }
+        }
+    }
+    $hooks = Join-Path $common "hooks"
+    if (Test-GuardExists $hooks) {
+        $hi = Get-Item -LiteralPath $hooks -Force -ErrorAction Stop
+        if (($hi.Attributes -band [IO.FileAttributes]::ReparsePoint) -or -not $hi.PSIsContainer) {
+            # hooks itself is a link (or not a directory): one entry, nothing inside is looked at
+            $state[$hooks] = Get-GuardEntry $hooks
+        } else {
+            $state[$hooks] = "dir"   # the existence of a real hooks directory is recorded too
+            Add-GuardTree $state $hooks
+        }
+    }
+    return $state
+}
+function Compare-GitGuardState($Before, $After) {
+    $changes = New-Object Collections.Generic.List[string]
+    foreach ($k in ($Before.Keys | Sort-Object)) {
+        if (-not $After.ContainsKey($k)) { $changes.Add("removed: $k") }
+        elseif ($After[$k] -ne $Before[$k]) { $changes.Add("modified: $k") }
+    }
+    foreach ($k in ($After.Keys | Sort-Object)) { if (-not $Before.ContainsKey($k)) { $changes.Add("added: $k") } }
+    return @($changes)
+}
 function Fail([int]$Code,[string]$Message) {
+    Remove-AllowTemp
     Write-Output "[ANTIGRAVITY_IMPLEMENT_ERROR] $Message"; [Console]::Error.WriteLine("Error: $Message"); exit $Code
 }
 if ($CloseSession -and -not $Session) { Fail 1 "-CloseSession requires -Session." }
@@ -21,6 +266,62 @@ if (-not $CloseSession -and -not $SpecFile) { Fail 1 "-SpecFile is required unle
 if ($SpecFile -and -not (Test-Path -LiteralPath $SpecFile -PathType Leaf)) { Fail 1 "Spec file not found: $SpecFile" }
 if (-not (Test-Path -LiteralPath $Repo -PathType Container)) { Fail 1 "Repository not found: $Repo" }
 if ($Timeout -le 0) { Fail 1 "Timeout must be greater than zero." }
+
+# Opt-in command execution (issue #34). The wrapper owns the validation (key ANTIGRAVITY_ALLOW_DANGEROUS=1
+# and every command). Before any snapshot, session, lock or prompt exists, this helper reads -AllowCommand and
+# -AllowCommandFile exactly once, writes the merged list to ONE temporary file, has the wrapper validate that
+# file (-ValidateExecOptInOnly), and then hands the very same file to the real run: nothing is re-read or
+# re-created in between, so the validated list is the list that is used. (-AllowCommand goes through a file
+# because Windows PowerShell 5.1 does not pass embedded double quotes through a native call intact.)
+# A value the wrapper must reject anyway (empty, control characters, a BOM, an unreadable or non-UTF-8 file)
+# is forwarded unchanged to the validation, which fails; a surprise success there is still refused.
+$hasAllowCmd = $PSBoundParameters.ContainsKey('AllowCommand')
+$hasAllowFile = $PSBoundParameters.ContainsKey('AllowCommandFile')
+$allowTemp = ""
+$allowForPrompt = @()
+$allowArgs = @()
+$allowPassThrough = $false
+function Initialize-AllowInputs {
+    $cmdOk = $hasAllowCmd -and $AllowCommand.Length -gt 0 -and $AllowCommand -notmatch '\p{Cc}' -and $AllowCommand.IndexOf([char]0xFEFF) -lt 0
+    $fileText = $null
+    $fileOk = $false
+    if ($hasAllowFile) {
+        try {
+            $fileText = (New-Object Text.UTF8Encoding($false, $true)).GetString([IO.File]::ReadAllBytes($AllowCommandFile))
+            $fileOk = $true
+        } catch { $fileOk = $false }
+    }
+    if (($hasAllowCmd -and -not $cmdOk) -or ($hasAllowFile -and -not $fileOk)) {
+        $script:allowPassThrough = $true
+        if ($hasAllowCmd) { $script:allowArgs += @("-AllowCommand", $AllowCommand) }
+        if ($hasAllowFile) { $script:allowArgs += @("-AllowCommandFile", $AllowCommandFile) }
+    } elseif ($hasAllowCmd -or $hasAllowFile) {
+        $allowLines = New-Object Collections.Generic.List[string]
+        if ($hasAllowCmd) { $allowLines.Add($AllowCommand) }
+        if ($hasAllowFile) {
+            $n = 0
+            foreach ($l in @($fileText -split "`r`n|`n")) {
+                $n++
+                if ($n -eq 1 -and $l.Length -gt 0 -and $l[0] -eq [char]0xFEFF) { $l = $l.Substring(1) }
+                if ($l -notmatch '^[ \t]*$') { $allowLines.Add($l) }
+            }
+        }
+        $script:allowForPrompt = @($allowLines)
+        $script:allowTemp = Join-Path $env:TEMP ("antigravity-allow-" + [guid]::NewGuid().ToString("N") + ".txt")
+        [IO.File]::WriteAllText($script:allowTemp, ($allowLines -join "`n"), (New-Object Text.UTF8Encoding($false)))
+        $script:allowArgs += @("-AllowCommandFile", $script:allowTemp)
+    }
+    if ($DangerouslySkipPermissions) { $script:allowArgs += "-DangerouslySkipPermissions" }
+}
+if ($hasAllowCmd -or $hasAllowFile -or $DangerouslySkipPermissions) {
+    if ($CloseSession) { Fail 1 "-AllowCommand, -AllowCommandFile and -DangerouslySkipPermissions cannot be combined with -CloseSession." }
+    Initialize-AllowInputs
+    $validateArgs = @($script:allowArgs)
+    & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "antigravity-wrapper.ps1") -ValidateExecOptInOnly @validateArgs
+    $validateCode = $LASTEXITCODE
+    if ($validateCode -ne 0) { Remove-AllowTemp; exit $validateCode }
+    if ($allowPassThrough) { Fail 1 "The allow command options were not accepted." }
+}
 $requestedRoot = (Resolve-Path -LiteralPath $Repo).Path
 $root = & git -C $requestedRoot -c core.excludesFile= rev-parse --show-toplevel
 if ($LASTEXITCODE -ne 0 -or -not $root) { Fail 1 "Target is not a Git working tree" }
@@ -286,17 +587,53 @@ try {
     $promptFile = Join-Path $env:TEMP ("antigravity-prompt-" + [guid]::NewGuid().ToString("N") + ".txt")
     $spec = Get-Content -LiteralPath $SpecFile -Raw -Encoding UTF8
     $safety = Get-Content -LiteralPath (Join-Path $PSScriptRoot "antigravity-implement-safety.txt") -Raw -Encoding UTF8
-    [IO.File]::WriteAllText($promptFile, "$safety`n`n---`n`n$spec", (New-Object Text.UTF8Encoding($false)))
+    # Opt-in command execution (issue #34). The wrapper validates the commands and the environment key
+    # (ANTIGRAVITY_ALLOW_DANGEROUS=1) and rejects before starting agy; this block only forwards the options
+    # and tells the agent what is allowed. -AllowCommand goes to the wrapper through a temporary file, because
+    # Windows PowerShell 5.1 does not pass embedded double quotes through a native call intact. A value the
+    # wrapper has to reject anyway (empty, control characters, missing file) is forwarded unchanged.
+    $addendum = ""
+    if ($allowForPrompt.Count -or $DangerouslySkipPermissions) {
+        $addLines = @('## 実行許可の追記(この呼び出しのみ。第 6 項の例外)')
+        if ($DangerouslySkipPermissions) { $addLines += '呼び出し元の明示的な指示により、この呼び出しではシェルコマンドの実行が承認なしで許可されている。' }
+        if ($allowForPrompt.Count) {
+            $addLines += '呼び出し元の明示的な指示により、この呼び出しでは次のコマンドの実行が許可されている(完全一致のみ。引数や形を変えたものは拒否される)。'
+            foreach ($c in $allowForPrompt) { $addLines += "- $c" }
+        }
+        $addLines += '許可されたコマンドは、依頼の検証に必要な範囲でだけ実行する。実行した場合は結果を報告し、実行しなかった・できなかったものは `### Verification Plan` に書く。'
+        $addLines += '第 1〜4 項の制約(対象リポジトリ外の変更、`.git`・認証情報・`.env` の変更、破壊的 Git 操作、commit、push、PR 作成、外部への送信、依存追加)は変わらない。許可されたコマンドの実行を口実にこれらを行わない。'
+        $addendum = ($addLines -join "`n")
+    }
+    $promptText = if ($addendum) { "$safety`n`n$addendum`n`n---`n`n$spec" } else { "$safety`n`n---`n`n$spec" }
+    [IO.File]::WriteAllText($promptFile, $promptText, (New-Object Text.UTF8Encoding($false)))
     try {
         $procArgs = @("-PromptFile",$promptFile,"-WorkDir",$root,"-Timeout",[string]$Timeout,"-AgentMode","accept-edits")
+        $procArgs += $allowArgs
         if ($Attachment) { $procArgs += @("-Attachment", $Attachment) }
         if ($AttachmentList) { $procArgs += @("-AttachmentList", $AttachmentList) }
         if ($Model) { $procArgs += @("-Model",$Model) }
         # Do not capture the wrapper output: it is emitted as soon as the wrapper
         # finishes, so the agent's report precedes the verification log (same
         # order as antigravity-implement.sh).
+        # Git execution guard (every run, every session round): record .git/config, config.worktree and
+        # hooks/* now (agy has not started), and compare them again right after agy, before any git command.
+        # A failure to record (before) stops without starting agy: exit 7 [ANTIGRAVITY_GIT_GUARD_FAILED].
+        # A failure to compare (after) is treated as a change: exit 6 [ANTIGRAVITY_GIT_CONFIG_CHANGED].
+        try { $guardBefore = Get-GitGuardState $root }
+        catch {
+            [Console]::Error.WriteLine("ANTIGRAVITY: git guard: cannot record the Git control files: $($_.Exception.Message)")
+            Write-Output "[ANTIGRAVITY_GIT_GUARD_FAILED] The state of the files that control Git execution could not be recorded, so agy was not started and no further git command was run. $($_.Exception.Message)"
+            exit 7
+        }
         & powershell -NoProfile -ExecutionPolicy Bypass -File $wrapper @procArgs
         $code = $LASTEXITCODE
+        try { $guardChanges = @(Compare-GitGuardState $guardBefore (Get-GitGuardState $root)) }
+        catch { $guardChanges = @("unverifiable: $($_.Exception.Message)") }
+        if ($guardChanges.Count) {
+            foreach ($c in $guardChanges) { [Console]::Error.WriteLine("ANTIGRAVITY: git guard: $c") }
+            Write-Output "[ANTIGRAVITY_GIT_CONFIG_CHANGED] Files that control Git execution changed during the run, so no git command was run (no verification, no session update; the working tree was left as is). Changed: $($guardChanges -join '; ')"
+            exit 6
+        }
         & powershell -NoProfile -ExecutionPolicy Bypass -File $verify check -Repo $root -Snapshot $snapshot
         $verifyCode = $LASTEXITCODE
 
@@ -330,6 +667,7 @@ try {
             Remove-Item -LiteralPath $snapshot -Force -ErrorAction SilentlyContinue
         }
         Remove-Item -LiteralPath $promptFile -Force -ErrorAction SilentlyContinue
+        if ($allowTemp) { Remove-Item -LiteralPath $allowTemp -Force -ErrorAction SilentlyContinue }
     }
 } finally {
     Exit-SessionLock
