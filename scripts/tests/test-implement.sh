@@ -391,6 +391,38 @@ case_allow_rejected_before_side_effects() {
 }
 # The user's allow command file is read once: validation and the real run both get the same private copy, so
 # swapping the original after the validation changes nothing. A stub wrapper swaps the original right before the real run.
+# --close-session cannot be combined with the opt-in options (as in the ps1 helper): rejected before anything is created
+case_allow_close_session_rejected() {
+    new_repo
+    local tdir="$SHIM/ctmp" o args
+    rm -rf "$tdir"; mkdir -p "$tdir"; printf 'ls\n' >"$SHIM/allow_ok.txt"
+    for args in "--allow-command|ls" "--allow-command-file|$SHIM/allow_ok.txt" "--dangerously-skip-permissions|"; do
+        set +e
+        if [[ -n "${args#*|}" ]]; then
+            o="$(TMPDIR="$tdir" ANTIGRAVITY_ALLOW_DANGEROUS=1 bash "$IMPLEMENT" --repo "$ROOT" --session "$SESSION" --close-session "${args%%|*}" "${args#*|}" 2>&1)"
+        else
+            o="$(TMPDIR="$tdir" ANTIGRAVITY_ALLOW_DANGEROUS=1 bash "$IMPLEMENT" --repo "$ROOT" --session "$SESSION" --close-session "${args%%|*}" 2>&1)"
+        fi
+        local code=$?
+        set -e
+        [[ $code -eq 1 && "$o" == *'cannot be combined with --close-session'* ]] || { echo "not rejected: $args ($code) $o" >&2; return 1; }
+        [[ -z "$(find "$tdir" -mindepth 1 -print -quit)" && ! -e "$SESSION.lock" ]] || { echo "side effects: $args" >&2; return 1; }
+    done
+}
+# The allow file reaches the wrapper byte for byte: these must be rejected through the helper exactly as the wrapper does
+case_allow_file_odd_bytes_rejected() {
+    new_repo
+    local f="$SHIM/allow_odd.txt" name
+    for name in cr_cr_lf bom_second_line double_bom; do
+        case "$name" in
+            cr_cr_lf) printf 'git status\r\r\necho ok\n' >"$f" ;;
+            bom_second_line) printf '\n\xef\xbb\xbfgit status\n' >"$f" ;;
+            double_bom) printf '\xef\xbb\xbf\xef\xbb\xbfgit status\n' >"$f" ;;
+        esac
+        impl_opt 1 --allow-command-file "$f"
+        [[ $IMPL_CODE -eq 1 && ! -e "$SHIM/argv" ]] || { echo "not rejected: $name ($IMPL_CODE)" >&2; return 1; }
+    done
+}
 case_allow_file_read_once() {
     new_repo
     local d="$SHIM/ctx" tdir="$SHIM/rtmp" orig="$SHIM/allow_swap.txt"
@@ -515,6 +547,23 @@ case_guard_symlink_unchanged() {
     new_repo; guard_mk_link "$ROOT/.git/hooks/pre-push" "$ROOT"
     PATH="$SHIM:$PATH" bash "$IMPLEMENT" --spec-file "$SPEC" --repo "$ROOT" --timeout 5 >"$SHIM/impl_out" 2>"$SHIM/impl_err"
     [[ $? -eq 0 ]] && ! grep -qF 'ANTIGRAVITY_GIT_' "$SHIM/impl_out" "$SHIM/impl_err"
+}
+# .git/config as a link: the content behind the link is recorded too (a link's target string alone would miss a
+# change made through the link). The fake agy writes through the link, so the link itself is untouched.
+case_guard_config_link_content() {
+    guard_can_link || { echo "SKIP: this host cannot create native symbolic links (guard_config_link_content)" >&2; return 0; }
+    new_repo; mv "$ROOT/.git/config" "$SHIM/cfg_real"; guard_mk_link "$ROOT/.git/config" "$SHIM/cfg_real"
+    guard_plain_run_ok || return 1                                  # a legitimate layout: success
+    GUARD_CONTENT="[user]
+ name = Y" GUARD_PATTERN="name = Y" guard_run .git/config
+    guard_expect_stop 'modified:' && grep -qF 'link content' "$SHIM/impl_err" && grep -qF 'name = Y' "$SHIM/cfg_real"
+}
+case_guard_config_worktree_link_content() {
+    guard_can_link || { echo "SKIP: this host cannot create native symbolic links (guard_config_worktree_link_content)" >&2; return 0; }
+    new_repo; printf '[user]\n name = X\n' >"$SHIM/cfgwt_real"; guard_mk_link "$ROOT/.git/config.worktree" "$SHIM/cfgwt_real"
+    GUARD_CONTENT="[user]
+ name = Y" GUARD_PATTERN="name = Y" guard_run .git/config.worktree
+    guard_expect_stop 'modified:' && grep -qF 'link content' "$SHIM/impl_err"
 }
 guard_hash_shim() {
     # sha256sum shim that fails for paths containing "pre-commit"; $1 = "always" or "after" (only once the fake agy wrote its marker)
@@ -689,6 +738,10 @@ testcase allow_dangerous_prompt case_allow_dangerous_prompt
 testcase allow_validation_error_surfaces case_allow_validation_error_surfaces
 testcase allow_rejected_before_side_effects case_allow_rejected_before_side_effects
 testcase allow_file_read_once case_allow_file_read_once
+testcase allow_close_session_rejected case_allow_close_session_rejected
+testcase allow_file_odd_bytes_rejected case_allow_file_odd_bytes_rejected
+testcase guard_config_link_content case_guard_config_link_content
+testcase guard_config_worktree_link_content case_guard_config_worktree_link_content
 testcase guard_config_changed case_guard_config_changed
 testcase guard_hook_added case_guard_hook_added
 testcase guard_hook_modified case_guard_hook_modified

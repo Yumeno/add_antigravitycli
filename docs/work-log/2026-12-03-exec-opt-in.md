@@ -80,7 +80,7 @@
 
 ## テスト
 
-- 結果: sh は test-wrapper 84/84、test-implement 61/61、test-verify 12/12、test-artifact 30/30。ps1 は test-wrapper 85 件すべて成功、test-implement・test-verify・test-skill-bundles は OK、test-artifact 30/30。
+- 結果: sh は test-wrapper 84/84、test-implement 65/65(PR レビューの修正後)、test-verify 12/12、test-artifact 30/30。ps1 は test-wrapper 85 件すべて成功、test-implement・test-verify・test-skill-bundles は OK、test-artifact 30/30。
 - ps1 版のシンボリックリンクを使うテストは、この環境では作成に管理者権限が要るためスキップされる(ジャンクションのテストは実行)。
 
 ## レビュー(Codex gpt-5.6-terra / agy)
@@ -92,3 +92,4 @@
 | 3 | Critical 0、Major 2 | Critical 0、Major 3 | hooks 配下のシンボリックリンクが検出をすり抜ける / 記録の失敗時に止まらない / `commondir` を比べていない / 一時ファイルを作らないという記述と実装の食い違い / 鍵が無いときの挙動の記載漏れ / 既定の前提の書き残し |
 | 4 | Critical 0、Major 1 | — | `.git/hooks` 自体がリンクのときに中を走査する / 種別の扱いが両版で違う |
 | 5 | Critical 0、Major 1 | — | `include.path` の読み込み先がガードの対象外(ユーザーの判断で、読み込み先も記録する対応を追加) |
+| PR | — | Major 3、Minor 2 | ps1 helper が許可リストを作り直すときに U+FEFF・単独 CR が検証をすり抜ける(作り直しをやめ、元の文字列をそのまま渡す)/ トップレベルの config などがリンクのとき中身をハッシュしない / sh helper が `--close-session` と opt-in の併用を拒否しない / 正規表現に生の不可視文字 / wrapper.sh に Bash 4 以降の構文(Bash 3.2 互換に戻す) |

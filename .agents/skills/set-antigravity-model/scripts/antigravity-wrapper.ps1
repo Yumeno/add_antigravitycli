@@ -200,8 +200,8 @@ if (($allowRequested -or $dangerous) -and $env:ANTIGRAVITY_ALLOW_DANGEROUS -cne 
 }
 # Whitespace at either end (U+0020, NBSP, U+1680, U+2000-200A, U+2028/2029, U+202F, U+205F, U+3000) and
 # invisible/format characters anywhere (zero-width, bidi controls, invisible operators, BOM) are rejected.
-$AllowEdgeSpaceRegex = '^[    -     　]|[    -     　]\z'
-$AllowInvisibleRegex = '[​-‏‪-‮⁠-⁤⁦-⁩﻿]'
+$AllowEdgeSpaceRegex = '^[ \u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000]|[ \u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000]\z'
+$AllowInvisibleRegex = '[\u200B-\u200F\u202A-\u202E\u2060-\u2064\u2066-\u2069\uFEFF]'
 function Add-AllowCommand([string]$Value, [string]$Source) {
     if ($Value.Length -eq 0) { Fail 1 "Allowed command from $Source is empty." }
     if ($Value -match '\p{Cc}') { Fail 1 "Allowed command from $Source contains a control character." }

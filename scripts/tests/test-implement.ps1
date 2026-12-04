@@ -370,6 +370,40 @@ exit `$LASTEXITCODE
         $o=& powershell -NoProfile -ExecutionPolicy Bypass -File $Script -SpecFile $Spec -Repo $Repo -AllowCommandFile $badUtf 2>&1
         if($LASTEXITCODE-ne 1-or($o|Out-String)-notmatch'not valid UTF-8'-or(Test-Path -LiteralPath $env:FAKE_ARGS)){throw "invalid UTF-8 accepted: $LASTEXITCODE`n$($o|Out-String)"}
         if(@(Get-ChildItem -LiteralPath $env:TEMP -Filter "antigravity-allow-*" -Force -ErrorAction SilentlyContinue).Count-ne $tempBeforeOnce){throw "private allow file left behind after rejection"}
+        # the allow file reaches the wrapper byte for byte: inputs the wrapper rejects must be rejected through the
+        # helper too (the helper used to drop blank lines and re-join, which made a BOM or a lone CR look legitimate)
+        $odd=[ordered]@{
+            "lone CR before CRLF"=[byte[]][Text.Encoding]::UTF8.GetBytes("git status`r`r`necho ok`n")
+            "BOM on line 2 after an empty line 1"=[byte[]]([byte[]]@(0x0A)+[byte[]]@(0xEF,0xBB,0xBF)+[Text.Encoding]::UTF8.GetBytes("git status`n"))
+            "two BOMs at the start"=[byte[]]([byte[]]@(0xEF,0xBB,0xBF,0xEF,0xBB,0xBF)+[Text.Encoding]::UTF8.GetBytes("git status`n"))
+        }
+        foreach($name in $odd.Keys){
+            $oddFile=Join-Path $Root "allow_odd.txt"; [IO.File]::WriteAllBytes($oddFile,$odd[$name])
+            foreach($extra in @(@(),@("-AllowCommand","ls"))){
+                Remove-Item -LiteralPath $env:FAKE_ARGS -ErrorAction SilentlyContinue
+                $o=& powershell -NoProfile -ExecutionPolicy Bypass -File $Script -SpecFile $Spec -Repo $Repo -AllowCommandFile $oddFile @extra 2>&1
+                if($LASTEXITCODE-ne 1-or(Test-Path -LiteralPath $env:FAKE_ARGS)){throw "odd allow file accepted through the helper ($name; extra=$($extra -join ' ')): $LASTEXITCODE`n$($o|Out-String)"}
+            }
+        }
+        if(@(Get-ChildItem -LiteralPath $env:TEMP -Filter "antigravity-allow-*" -Force -ErrorAction SilentlyContinue).Count-ne $tempBeforeOnce){throw "private allow file left behind after odd-file rejection"}
+        # the same text the wrapper accepts directly (one leading BOM, CRLF, blank lines) reaches settings unchanged,
+        # with and without -AllowCommand in front of it
+        $okFile=Join-Path $Root "allow_ok_bom.txt"
+        [IO.File]::WriteAllBytes($okFile,[byte[]]([byte[]]@(0xEF,0xBB,0xBF)+[Text.Encoding]::UTF8.GetBytes("`r`n  `r`nls -la`r`n`r`npwd")))
+        foreach($extra in @(@(),@("-AllowCommand","git status"))){
+            Remove-Item -LiteralPath $allowCopy -ErrorAction SilentlyContinue; $env:FAKE_SETTINGS_COPY=$allowCopy
+            $o=& powershell -NoProfile -ExecutionPolicy Bypass -File $Script -SpecFile $Spec -Repo $Repo -AllowCommandFile $okFile @extra 2>&1
+            if($LASTEXITCODE-ne 0){throw "BOM + blank lines file rejected ($($extra -join ' ')): $LASTEXITCODE`n$($o|Out-String)"}
+            $want=$(if($extra.Count){'{"permissions":{"allow":["command(git status)","command(ls -la)","command(pwd)"]}}'}else{'{"permissions":{"allow":["command(ls -la)","command(pwd)"]}}'})
+            if([IO.File]::ReadAllText($allowCopy)-cne $want){throw "settings mismatch for BOM + blank lines file: $([IO.File]::ReadAllText($allowCopy))"}
+        }
+        Remove-Item Env:FAKE_SETTINGS_COPY -ErrorAction SilentlyContinue
+        # --close-session cannot be combined with the opt-in options, and nothing is created
+        foreach($opt in @(@("-AllowCommand","ls"),@("-AllowCommandFile",$okFile),@("-DangerouslySkipPermissions"))){
+            $o=& powershell -NoProfile -ExecutionPolicy Bypass -File $Script -Repo $Repo -Session (Join-Path $Root "session_close_optin.json") -CloseSession @opt 2>&1
+            if($LASTEXITCODE-ne 1-or($o|Out-String)-notmatch'cannot be combined with -CloseSession'){throw "-CloseSession with opt-in accepted ($($opt -join ' ')): $LASTEXITCODE`n$($o|Out-String)"}
+        }
+        if(@(Get-ChildItem -LiteralPath $env:TEMP -Filter "antigravity-allow-*" -Force -ErrorAction SilentlyContinue).Count-ne $tempBeforeOnce){throw "private allow file left behind after -CloseSession rejection"}
         # default path: prompt is exactly safety + separator + spec, no flag
         Remove-Item Env:ANTIGRAVITY_ALLOW_DANGEROUS -ErrorAction SilentlyContinue
         $o=& powershell -NoProfile -ExecutionPolicy Bypass -File $Script -SpecFile $Spec -Repo $Repo 2>&1
@@ -519,6 +553,28 @@ exit `$LASTEXITCODE
     # commondir replaced
     $gr=New-GuardRepo; [IO.File]::WriteAllText((Join-Path $gr ".git\commondir"),".`n")
     AssertGuardStop (GuardRun $gr ".git\commondir" @() @{Content="./"; Pattern="./"}) "commondir replaced" 'gitguard:modified:.*commondir'
+    # .git/config and .git/config.worktree as symbolic links: the content behind the link is recorded too, so a change
+    # made through the link is detected (a link's target string alone would not change). Links are made with
+    # "cmd /c mklink" because New-Item -ItemType SymbolicLink needs administrator rights in Windows PowerShell 5.1,
+    # while mklink also works with Developer Mode.
+    function New-TestFileLink([string]$Link,[string]$Target) {
+        $null=& cmd.exe /c mklink "`"$Link`"" "`"$Target`"" 2>&1
+        return ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $Link) -and ((Get-Item -LiteralPath $Link -Force).Attributes -band [IO.FileAttributes]::ReparsePoint))
+    }
+    $probeReal=Join-Path $Root "probe_real.txt"; [IO.File]::WriteAllText($probeReal,"x")
+    $probeLink=Join-Path $Root "probe_link.txt"; Remove-Item -LiteralPath $probeLink -Force -ErrorAction SilentlyContinue
+    $canFileLink=New-TestFileLink $probeLink $probeReal
+    if(-not $canFileLink){ Write-Host "SKIP config symbolic link guard tests: cannot create symbolic links here (mklink failed)" }
+    else {
+        $gr=New-GuardRepo; $cfgReal=Join-Path $Root ("cfg_real_"+[guid]::NewGuid().ToString("N")); Move-Item -LiteralPath (Join-Path $gr ".git\config") -Destination $cfgReal
+        if(-not (New-TestFileLink (Join-Path $gr ".git\config") $cfgReal)){throw "could not create the .git/config link"}
+        AssertPlainRun $gr "config symlink unchanged"
+        AssertGuardStop (GuardRun $gr ".git\config" @() @{Content="[user]`n name = Y"; Pattern="name = Y"}) "config symlink content changed" 'gitguard:modified:.*\.git\\config\(linkcontent\)'
+        if((Get-Content -LiteralPath $cfgReal -Raw)-notmatch'name = Y'){throw "the change did not go through the link"}
+        $gr=New-GuardRepo; $cfgwtReal=Join-Path $Root ("cfgwt_real_"+[guid]::NewGuid().ToString("N")); [IO.File]::WriteAllText($cfgwtReal,"[user]`n name = X`n")
+        if(-not (New-TestFileLink (Join-Path $gr ".git\config.worktree") $cfgwtReal)){throw "could not create the .git/config.worktree link"}
+        AssertGuardStop (GuardRun $gr ".git\config.worktree" @() @{Content="[user]`n name = Y"; Pattern="name = Y"}) "config.worktree symlink content changed" 'gitguard:modified:.*config\.worktree\(linkcontent\)'
+    }
     # failure to record BEFORE agy: a file that cannot be opened (config.worktree, exclusively locked) stops with exit 7, agy never starts
     $gr=New-GuardRepo; $lockedHook=Join-Path $gr ".git\config.worktree"; [IO.File]::WriteAllText($lockedHook,"original`n")
     $lock=[IO.File]::Open($lockedHook,[IO.FileMode]::Open,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None)

@@ -169,6 +169,19 @@ function Get-GuardContentEntry([string]$Path) {
     } finally { $fs.Dispose() }
     return "file $h"
 }
+# Records a top-level guard file (config, config.worktree, .git file, commondir). When it is a link, the string
+# of the target is not enough: the content it points to is recorded as well, under "<key> (link content)", the
+# same way include targets are. A directory behind the link is a failure; a dangling link is recorded as missing.
+function Add-GuardFileEntry([hashtable]$State, [string]$Key, [string]$Path) {
+    $State[$Key] = Get-GuardEntry $Path
+    $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+    if (-not ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return }
+    $through = $null
+    try { $through = Get-Item -LiteralPath $Path -ErrorAction Stop } catch { }
+    if ($null -eq $through -or -not (Test-Path -LiteralPath $Path)) { $State["$Key (link content)"] = "missing"; return }
+    if ($through.PSIsContainer) { throw "guarded path is a link to a directory: $Path" }
+    $State["$Key (link content)"] = Get-GuardContentEntry $Path
+}
 function Add-GuardConfig([hashtable]$State, [string]$File, [int]$Depth, [hashtable]$Ctx) {
     # parses an already recorded config file and records every include target
     if ($Depth -gt 10) { throw "config include nesting is deeper than 10 at $File" }
@@ -209,7 +222,7 @@ function Get-GitGuardState([string]$Root) {
     $gitDir = $dotGit
     $di = Get-Item -LiteralPath $dotGit -Force -ErrorAction Stop
     if (-not $di.PSIsContainer) {
-        $state["$dotGit (gitdir file)"] = Get-GuardEntry $dotGit
+        Add-GuardFileEntry $state "$dotGit (gitdir file)" $dotGit
         $text = [IO.File]::ReadAllText($dotGit)
         if ($text -notmatch '(?m)^gitdir:\s*(.+?)\s*$') { throw ".git file has no gitdir line" }
         $gitDir = Resolve-GuardDir $Root $matches[1]
@@ -218,7 +231,7 @@ function Get-GitGuardState([string]$Root) {
     $common = $gitDir
     $commonFile = Join-Path $gitDir "commondir"
     if (Test-GuardExists $commonFile) {
-        $state[$commonFile] = Get-GuardEntry $commonFile
+        Add-GuardFileEntry $state $commonFile $commonFile
         $c = ([IO.File]::ReadAllText($commonFile)).Trim()
         if (-not $c) { throw "commondir is empty: $commonFile" }
         $common = Resolve-GuardDir $gitDir $c
@@ -228,7 +241,7 @@ function Get-GitGuardState([string]$Root) {
         foreach ($name in @("config", "config.worktree")) {
             $f = Join-Path $dir $name
             if (Test-GuardExists $f) {
-                $state[$f] = Get-GuardEntry $f
+                Add-GuardFileEntry $state $f $f
                 Add-GuardConfig $state ([IO.Path]::GetFullPath($f)) 0 $guardCtx   # follow include.path / includeIf.*.path
             }
         }
@@ -308,7 +321,19 @@ function Initialize-AllowInputs {
         }
         $script:allowForPrompt = @($allowLines)
         $script:allowTemp = Join-Path $env:TEMP ("antigravity-allow-" + [guid]::NewGuid().ToString("N") + ".txt")
-        [IO.File]::WriteAllText($script:allowTemp, ($allowLines -join "`n"), (New-Object Text.UTF8Encoding($false)))
+        # The wrapper validates exactly the bytes it is given, so the temporary file must not be a re-assembled
+        # copy (dropping blank lines or re-joining lines would change what a leading BOM, a lone CR or an
+        # invisible character means). With only a file it is the original text, unchanged. With -AllowCommand as
+        # well, the command becomes line 1 and the file text follows verbatim; the one BOM the wrapper would
+        # have stripped from the file's very first line is removed here (and only that one).
+        $tempText = ""
+        if ($hasAllowCmd) { $tempText = $AllowCommand + "`n" }
+        if ($hasAllowFile) {
+            $body = $fileText
+            if ($hasAllowCmd -and $body.Length -gt 0 -and $body[0] -eq [char]0xFEFF) { $body = $body.Substring(1) }
+            $tempText += $body
+        }
+        [IO.File]::WriteAllText($script:allowTemp, $tempText, (New-Object Text.UTF8Encoding($false)))
         $script:allowArgs += @("-AllowCommandFile", $script:allowTemp)
     }
     if ($DangerouslySkipPermissions) { $script:allowArgs += "-DangerouslySkipPermissions" }

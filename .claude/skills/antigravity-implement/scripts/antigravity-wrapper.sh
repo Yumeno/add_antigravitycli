@@ -136,14 +136,15 @@ fi
 # controls are rejected. They are matched as literal UTF-8 byte sequences in the C locale (no locale
 # dependence; bracket ranges over bytes >= 0x80 are unreliable in some bash builds, so none are used).
 utf8_of() {
-    # utf8_of VAR CODEPOINT: store the UTF-8 bytes of a BMP code point in VAR.
-    local -n _out="$1"; local cp=$(( $2 )) fmt
+    # utf8_of CODEPOINT: store the UTF-8 bytes of a BMP code point in the global UTF8_OF
+    # (no namerefs: this wrapper must keep running on Bash 3.2, the macOS system bash).
+    local cp=$(( $1 )) fmt
     if (( cp < 0x800 )); then
         printf -v fmt '\\x%02x\\x%02x' $(( 0xC0 | (cp >> 6) )) $(( 0x80 | (cp & 0x3F) ))
     else
         printf -v fmt '\\x%02x\\x%02x\\x%02x' $(( 0xE0 | (cp >> 12) )) $(( 0x80 | ((cp >> 6) & 0x3F) )) $(( 0x80 | (cp & 0x3F) ))
     fi
-    printf -v _out "$fmt"
+    printf -v UTF8_OF "$fmt"
 }
 valid_utf8() {
     # Strict UTF-8 (RFC 3629) check of "$1", byte by byte in the C locale: rejects bytes 80-C1 and F5-FF as
@@ -174,22 +175,22 @@ ALLOW_EDGE_SPACES=(' ')
 ALLOW_INVISIBLES=()
 ALLOW_C1=()
 build_allow_char_tables() {
-    local cp seq
+    local cp
     for cp in 0xA0 0x1680 0x2000 0x2001 0x2002 0x2003 0x2004 0x2005 0x2006 0x2007 0x2008 0x2009 0x200A \
               0x2028 0x2029 0x202F 0x205F 0x3000; do
-        utf8_of seq "$cp"; ALLOW_EDGE_SPACES+=("$seq")
+        utf8_of "$cp"; ALLOW_EDGE_SPACES+=("$UTF8_OF")
     done
     for cp in 0x200B 0x200C 0x200D 0x200E 0x200F 0x202A 0x202B 0x202C 0x202D 0x202E \
               0x2060 0x2061 0x2062 0x2063 0x2064 0x2066 0x2067 0x2068 0x2069 0xFEFF; do
-        utf8_of seq "$cp"; ALLOW_INVISIBLES+=("$seq")
+        utf8_of "$cp"; ALLOW_INVISIBLES+=("$UTF8_OF")
     done
     for (( cp = 0x80; cp <= 0x9F; cp++ )); do
-        utf8_of seq "$cp"; ALLOW_C1+=("$seq")
+        utf8_of "$cp"; ALLOW_C1+=("$UTF8_OF")
     done
 }
 if [[ "$ALLOW_COMMAND_SET" -eq 1 || "$ALLOW_COMMAND_FILE_SET" -eq 1 ]]; then build_allow_char_tables; fi
 add_allow_command() {
-    local value="$1" source="$2" len lower seq
+    local value="$1" source="$2" len seq
     local LC_ALL=C
     len="${#value}"   # bytes, because of LC_ALL=C
     [[ -n "$value" ]] || die 1 "Allowed command from $source is empty."
@@ -210,9 +211,10 @@ add_allow_command() {
     done
     [[ "$value" != *'*'* ]] ||
         die 1 "Allowed command from $source contains '*' (wildcards are not allowed)."
-    lower="${value,,}"
-    [[ "$lower" != regex:* ]] ||
-        die 1 "Allowed command from $source starts with 'regex:' (not allowed)."
+    # case-insensitive "regex:" prefix, by globbing (no ${var,,}: Bash 3.2 has no case conversion)
+    case "$value" in
+        [Rr][Ee][Gg][Ee][Xx]:*) die 1 "Allowed command from $source starts with 'regex:' (not allowed)." ;;
+    esac
     [[ "$len" -le 1000 ]] ||
         die 1 "Allowed command from $source is longer than 1000 bytes (UTF-8)."
     [[ "${#ALLOW_COMMANDS[@]}" -lt 10 ]] ||

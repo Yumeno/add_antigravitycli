@@ -188,6 +188,22 @@ guard_resolve_include() {
     if [[ "$v" == /* || "$v" =~ ^[A-Za-z]:[\\/] || "$v" == '\\'* ]]; then GUARD_RESOLVED="$v"; else GUARD_RESOLVED="${from%/*}/$v"; fi
     return 0
 }
+guard_record() {
+    # guard_record KEY FILE ARRAYNAME: records a top-level guard file (config, config.worktree, .git file, commondir).
+    # When it is a link, the target string is not enough: the content behind it is recorded too, under
+    # "KEY (link content)", like include targets. A directory behind the link fails; a dangling link is "missing".
+    local key="$1" f="$2" e
+    local -n _gr="$3"
+    e="$(guard_entry "$f")" || return 1
+    _gr["$key"]="$e"
+    [[ -L "$f" ]] || return 0
+    if [[ -f "$f" ]]; then
+        e="$(guard_sha "$f")" || return 1
+        _gr["$key (link content)"]="$e"
+    elif [[ -e "$f" ]]; then return 1
+    else _gr["$key (link content)"]="missing"; fi
+    return 0
+}
 guard_add_config() {
     # guard_add_config FILE DEPTH ARRAYNAME: parses FILE (an already recorded config file) and records every include target
     local f="$1" depth="$2" text target v e k
@@ -236,8 +252,7 @@ guard_collect() {
     git_dir="$dot_git"
     if [[ -L "$dot_git" || ! -d "$dot_git" ]]; then
         [[ -f "$dot_git" ]] || { GUARD_ERR="cannot read $dot_git"; return 1; }
-        e="$(guard_entry "$dot_git")" || { GUARD_ERR="cannot record $dot_git"; return 1; }
-        _g["$dot_git (gitdir file)"]="$e"
+        guard_record "$dot_git (gitdir file)" "$dot_git" "$1" || { GUARD_ERR="cannot record $dot_git"; return 1; }
         IFS= read -r text <"$dot_git" || [[ -n "$text" ]] || { GUARD_ERR="cannot read $dot_git"; return 1; }
         text="${text%$'\r'}"
         [[ "$text" == gitdir:* ]] || { GUARD_ERR="$dot_git has no gitdir line"; return 1; }
@@ -249,8 +264,7 @@ guard_collect() {
     fi
     common="$git_dir"
     if [[ -e "$git_dir/commondir" || -L "$git_dir/commondir" ]]; then
-        e="$(guard_entry "$git_dir/commondir")" || { GUARD_ERR="cannot record $git_dir/commondir"; return 1; }
-        _g["$git_dir/commondir"]="$e"
+        guard_record "$git_dir/commondir" "$git_dir/commondir" "$1" || { GUARD_ERR="cannot record $git_dir/commondir"; return 1; }
         IFS= read -r c <"$git_dir/commondir" || [[ -n "$c" ]] || { GUARD_ERR="cannot read $git_dir/commondir"; return 1; }
         c="${c%$'\r'}"
         [[ -n "$c" ]] || { GUARD_ERR="commondir is empty: $git_dir/commondir"; return 1; }
@@ -262,8 +276,7 @@ guard_collect() {
         for name in config config.worktree; do
             f="$dir/$name"
             if [[ -e "$f" || -L "$f" ]]; then
-                e="$(guard_entry "$f")" || { GUARD_ERR="cannot record $f"; return 1; }
-                _g["$f"]="$e"
+                guard_record "$f" "$f" "$1" || { GUARD_ERR="cannot record $f"; return 1; }
                 guard_add_config "$f" 0 "$1" || return 1     # follow include.path / includeIf.*.path (never evaluates conditions)
             fi
         done
@@ -335,6 +348,9 @@ else
 fi
 if [[ "$ADOPT_CHANGES" -eq 1 && ( -z "$SESSION" || "$CLOSE_SESSION" -eq 1 ) ]]; then
     die '--adopt-changes is only valid when continuing a session.'
+fi
+if [[ "$CLOSE_SESSION" -eq 1 && ( "$ALLOW_COMMAND_SET" -eq 1 || "$ALLOW_COMMAND_FILE_SET" -eq 1 || "$DANGEROUS" -eq 1 ) ]]; then
+    die '--allow-command, --allow-command-file and --dangerously-skip-permissions cannot be combined with --close-session.'
 fi
 # Opt-in command execution (issue #34): the wrapper checks the key and every command first, in a mode that
 # creates nothing, so a rejected opt-in leaves no snapshot, session, lock or temporary file behind.
