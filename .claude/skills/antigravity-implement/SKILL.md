@@ -12,8 +12,8 @@ allowed-tools: Bash Read Grep Glob
 1. 対象は現在の作業ディレクトリのリポジトリ（ユーザーが作業中のプロジェクト）とし、それがGitリポジトリか確認する。委任のためにリポジトリを新規作成しない。
 2. `git status --short` がcleanでなければ停止する。stash、reset、checkoutを行わない（同一セッションの2回目以降は下記の継続委任を使う）。
 3. `HEAD`、ブランチ、statusを記録する。
-4. 変更範囲、禁止範囲、受け入れ条件、テストをUTF-8の一時仕様ファイルへ明記する。agentはシェルコマンド（テスト・ビルド・git）を実行できない前提で書く（非対話実行では自動拒否される。wrapperが `permissions.allow` を空に固定するため、ユーザーのagy設定(`~/.gemini/antigravity-cli/settings.json`)の allow に関係なく拒否される。安全制約テキストで禁止済み）。テストは自分が実行する。
-5. commit、push、PR、依存追加、破壊的操作を許可しない。承認回避フラグは使わない(wrapperにも無い)。
+4. 変更範囲、禁止範囲、受け入れ条件、テストをUTF-8の一時仕様ファイルへ明記する。既定ではagentはシェルコマンド（テスト・ビルド・git）を実行できない前提で書く（非対話実行では自動拒否される。wrapperが `permissions.allow` を空に固定するため、ユーザーのagy設定(`~/.gemini/antigravity-cli/settings.json`)の allow に関係なく拒否される。安全制約テキストで禁止済み）。テストは自分が実行する。ユーザーがその依頼で明示的に指示したときだけ、下記の「コマンド実行のopt-in」でagentにコマンドを許可できる。
+5. commit、push、PR、依存追加、破壊的操作を許可しない。承認回避フラグ（`-DangerouslySkipPermissions` / `--dangerously-skip-permissions`）は既定では使わない。ユーザーがその依頼で明示的に指示したときだけ、下記のopt-inとして使える。
 6. この `SKILL.md` のディレクトリ（通常 `$CLAUDE_SKILL_DIR`）直下の `scripts/` を絶対パスへ解決し、同梱されたhelperを単独コマンドで呼ぶ。現在の作業ディレクトリや共通 `$HOME/scripts` を前提にしない。
 
 ```bash
@@ -28,12 +28,29 @@ bash "<解決したscripts>/antigravity-implement.sh" --spec-file "/absolute/spe
 
 bashでは`--attachment`を必要な数だけ順序どおり反復する。
 
-7. 成功申告を信用せず、`git status --short`、`git diff --stat`、`git diff` と受け入れテストを自分で確認する。agentの `### Verification Plan` は提案にすぎない。差分を読んでから実行するテストを自分で選ぶ。
+7. helperがagentの実行後に `.git/config`・`.git/config.worktree`・`.git/hooks` の変化を検出して止まったとき(`[ANTIGRAVITY_GIT_CONFIG_CHANGED]`、終了コード6)は、そこで止まる。記録の失敗(`[ANTIGRAVITY_GIT_GUARD_FAILED]`、終了コード7。agyは起動していない)のときは、原因を報告する。gitコマンド、テスト、`-CloseSession` などのセッション操作へ進まず、変化したファイルを読むだけにしてユーザーへ報告する(gitを実行した時点で、書き換えられた設定やhookのコードが実行され得るため)。以下はこの表示が無かったときの手順。成功申告を信用せず、`git status --short`、`git diff --stat`、`git diff` と受け入れテストを自分で確認する。agentの `### Verification Plan` は提案にすぎない。差分を読んでから実行するテストを自分で選ぶ。
 10. 継続委任: 1回目は `-Session <リポジトリ外のパス>`（bashは `--session`）を付けて実行する。テストが失敗したら、失敗ログの要点（コマンドと終了コード、失敗テスト名、例外型・ファイル・行番号、期待値と実際値、呼び出し元が追加した受け入れテストならその抜粋、修正を許可するファイル。成功ログ・ライブラリ内部のトレース・ANSI 制御文字・新要件は含めない）と「この失敗だけを直す」旨の新しい仕様ファイルで同じ `-Session` を付けて再実行する。helperはworking treeの変更がセッション記録の範囲内かを確認し、範囲外なら一覧を出して停止する。自分のテスト実行の副産物（`__pycache__` 等）が原因なら一覧を確認して `-AdoptChanges`（`--adopt-changes`）で取り込み、それ以外は取り込まずstashやresetもせず報告する。反復は既定3回まで。終了時に `-Session <path> -CloseSession`（`--close-session`）で削除する。実行中は `<session>.lock` で並行実行を拒否し、異常終了で残ったlockはプロセス停止を確認して手動で削除する。セッションファイルは手で編集しない（改竄検査で拒否される）。`-Session` なしは従来どおりの単発実行。
-8. 依頼外変更、秘密情報、生成物、依存追加、危険なコマンド、テスト弱体化を検査し、変更ファイル、テスト結果、残課題を報告する。問題があっても無断で変更を破棄しない。
-9. 自分が作成した一時仕様ファイルだけを削除する。
+8. 依頼外変更、秘密情報、生成物、依存追加、危険なコマンド、テスト弱体化を検査し、変更ファイル、テスト結果、残課題(opt-inを使ったときは、使ったオプションと許可したコマンドも)を報告する。問題があっても無断で変更を破棄しない。
+9. 自分が作成した一時仕様ファイルと許可リストのファイル(`-AllowCommandFile` / `--allow-command-file`)だけを削除する。
 
-wrapperはAntigravity CLIのboolean `--sandbox` を常に有効化する。sandboxへmode値を渡そうとしない。wrapperはAgent Modeを固定する。このスキルは helper 経由で `accept-edits`(ワークスペース内の読み書きのみ)を指定する。`-AgentMode` / `--agent-mode` は `default` と `accept-edits` のみ許可。ワークスペース外のファイルアクセスはagyの権限判定で拒否されるが、OSの一時ディレクトリ(`%TEMP%` 等)はagy側の扱いにより対象外。
+wrapperはAntigravity CLIのboolean `--sandbox` を常に有効化する。sandboxへmode値を渡そうとしない。wrapperはAgent Modeを固定する。このスキルは helper 経由で `accept-edits`(既定ではワークスペース内の読み書きのみ。下記のopt-inを使ったときはコマンドの実行も加わり、`-DangerouslySkipPermissions` ではほかの承認も外れ得る)を指定する。`-AgentMode` / `--agent-mode` は `default` と `accept-edits` のみ許可。既定では、ワークスペース外のファイルアクセスはagyの権限判定で拒否されるが、OSの一時ディレクトリ(`%TEMP%` 等)はagy側の扱いにより対象外。
+
+## コマンド実行のopt-in(既定では使わない)
+
+- 使う条件: ユーザーがその依頼で、agentにコマンドを実行させることを明示的に指示したときだけ使う。「テストが通るまで直させて」のような依頼だけでは使わない(既定どおり、自分がテストを回して継続委任する)。自分の判断で足さない。許可すべきコマンドが分からないときは、`-DangerouslySkipPermissions` に切り替えず、ユーザーに確認する。
+- オプション(各1回まで。`--attachment` と違い反復しない。併用は可):
+  - `-AllowCommand "<1件>"`(bashは `--allow-command`): そのコマンドを許可する。照合はコマンド全体の完全一致を想定している。ただし、引数を足したものや `;`・`&&` でつないだものが拒否されるかは、未検証。
+  - `-AllowCommandFile <path>`(bashは `--allow-command-file`): 複数のとき。UTF-8で1行1コマンド。リポジトリの外に作り、実行後に削除する。ps1版では、引用符を含むコマンドもこちらで渡す。
+  - `-DangerouslySkipPermissions`(bashは `--dangerously-skip-permissions`): agyの承認をすべて外す。コマンド以外(ファイル操作やほかのツール)の承認も外れ得る。ユーザーがこれを明示したときだけ使う。
+  - 拒否される入力: 空文字、制御文字・不可視の書式文字、前後の空白、`*`、`regex:` で始まるもの(大文字小文字を区別しない)。1件はUTF-8で1000バイトまで。件数は `-AllowCommand` と `-AllowCommandFile` を合わせて10件まで。
+- 環境変数の鍵: 呼び出しのたびに、コマンドの前に `ANTIGRAVITY_ALLOW_DANGEROUS=1` を付ける。常時設定しない。
+  - bashから(優先。単独コマンドのまま渡せる): `ANTIGRAVITY_ALLOW_DANGEROUS=1 bash "<解決したscripts>/antigravity-implement.sh" ...` / `ANTIGRAVITY_ALLOW_DANGEROUS=1 powershell -ExecutionPolicy Bypass -NoProfile -File "<解決したscripts>/antigravity-implement.ps1" ...`
+  - PowerShellから: `try { $env:ANTIGRAVITY_ALLOW_DANGEROUS='1'; powershell -ExecutionPolicy Bypass -NoProfile -File "<解決したscripts>/antigravity-implement.ps1" ... } finally { Remove-Item Env:ANTIGRAVITY_ALLOW_DANGEROUS -ErrorAction SilentlyContinue }`
+- 仕様ファイルには、許可したコマンドを何のために実行させるかを書く。「コマンドを実行しない」とは書かない。
+- helperは、許可したコマンドの一覧(dangerousなら、実行が許可されていること。併用ならその両方)と、ほかの禁止事項(commit・push・外部送信・依存追加・破壊的操作)が変わらないことを、agentへの指示に追記する。ただし、これは指示であって技術的な強制ではない。許可したコマンドはagentが書いたコードを実行し得るので、許可リストは閉じ込めにならない。
+- 継続委任(`-Session` / `--session`)では、opt-inを毎回指定する(セッションには保存されない)。同じ依頼の継続なら、ユーザーの指示は2回目以降にも及ぶ。agentがコマンドで作ったファイル(ビルド成果物など)はagentの変更として扱い、検収で不要な生成物がないかを確かめる。
+- opt-inを使っても、独立検収(差分を読み、自分でテストを実行する)は省略しない。agentがテストを実行したという報告は根拠にしない。
+- 検収報告に、使ったオプションと許可したコマンドを書く。
 
 ## 画像アセットの生成・編集
 

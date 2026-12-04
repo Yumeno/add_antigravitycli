@@ -53,12 +53,287 @@ t_empty() {
     set +e; out="$(PATH="$ROOT/bin:$PATH" bash "$WRAPPER" --prompt hi 2>/dev/null)"; code=$?; set -e
     [[ $code -eq 1 && "$out" == *'[ANTIGRAVITY_WRAPPER_ERROR]'* ]]
 }
+# --- opt-in command execution (issue #34). The key env var is only ever set inline for one call. ---
+# wopt ENVVALUE ARGS...: ENVVALUE "-" means the variable is unset; stdout+stderr go to $ROOT/wopt_out/err.
+wopt() {
+    local envval="$1"; shift
+    rm -f "$ROOT/argv"
+    set +e
+    if [[ "$envval" == - ]]; then
+        env -u ANTIGRAVITY_ALLOW_DANGEROUS PATH="$ROOT/bin:$PATH" bash "$WRAPPER" --prompt hi --workdir "$ROOT/work" "$@" >"$ROOT/wopt_out" 2>"$ROOT/wopt_err"
+    else
+        env ANTIGRAVITY_ALLOW_DANGEROUS="$envval" PATH="$ROOT/bin:$PATH" bash "$WRAPPER" --prompt hi --workdir "$ROOT/work" "$@" >"$ROOT/wopt_out" 2>"$ROOT/wopt_err"
+    fi
+    WOPT_CODE=$?
+    set -e
+}
 t_danger_rejected() {
-    # The wrapper has no approval-bypass flag: it fails like any unknown option, even with the old env opt-in.
+    export FAKE_AGY_OUTPUT=ok
+    local envval opt
+    for envval in - 0 true 11 ''; do
+        printf 'x\n' >"$ROOT/allow.txt"
+        for opt in "--dangerously-skip-permissions" "--allow-command|echo hi" "--allow-command-file|$ROOT/allow.txt"; do
+            if [[ "$opt" == *'|'* ]]; then wopt "$envval" "${opt%%|*}" "${opt#*|}"; else wopt "$envval" "$opt"; fi
+            [[ $WOPT_CODE -eq 1 && ! -e "$ROOT/argv" ]] || return 1
+            grep -qF '[ANTIGRAVITY_WRAPPER_ERROR]' "$ROOT/wopt_out" || return 1
+            grep -qF 'ANTIGRAVITY_ALLOW_DANGEROUS=1' "$ROOT/wopt_out" || return 1
+        done
+    done
+}
+t_danger_env_not_needed_by_default() {
+    # Without any opt-in the variable is not looked at, whatever its value.
+    export FAKE_AGY_OUTPUT=ok
+    local envval
+    for envval in - 0 junk; do
+        wopt "$envval"
+        [[ $WOPT_CODE -eq 0 ]] || return 1
+        ! grep -qx -- '--dangerously-skip-permissions' "$ROOT/argv" || return 1
+    done
+}
+t_dangerous_flag_passed() {
+    export FAKE_AGY_OUTPUT=ok FAKE_AGY_SETTINGS_COPY="$ROOT/settings_copy_dng"
+    rm -f "$ROOT/settings_copy_dng"
+    wopt 1 --dangerously-skip-permissions
+    unset FAKE_AGY_SETTINGS_COPY
+    [[ $WOPT_CODE -eq 0 ]] || return 1
+    grep -qx -- '--dangerously-skip-permissions' "$ROOT/argv" || return 1
+    [[ "$(cat "$ROOT/settings_copy_dng")" == '{"agentMode":"","permissions":{"allow":[]}}' ]] || return 1
+    grep -qF 'allow_commands=0 dangerous=1' "$ROOT/wopt_err" || return 1
+    wopt 1 --allow-command 'echo hi'
+    ! grep -qx -- '--dangerously-skip-permissions' "$ROOT/argv" || return 1
+    grep -qF 'allow_commands=1 dangerous=0' "$ROOT/wopt_err" || return 1
+    wopt -
+    grep -qF 'allow_commands=0 dangerous=0' "$ROOT/wopt_err"
+}
+t_allow_command_validation() {
+    export FAKE_AGY_OUTPUT=ok
+    local bad c i
+    local long1001; long1001="$(printf 'a%.0s' $(seq 1 1001))"
+    for bad in $'a\nb' $'a\tb' $'a\rb' $'a\x01b' $'a\x7fb' 'a*b' 'regex:^ls$' 'REGEX:x' '' ' ls' 'ls ' "$long1001"; do
+        wopt 1 --allow-command "$bad"
+        [[ $WOPT_CODE -eq 1 && ! -e "$ROOT/argv" ]] || { printf 'not rejected: %q\n' "$bad" >&2; return 1; }
+        grep -qF '[ANTIGRAVITY_WRAPPER_ERROR]' "$ROOT/wopt_out" || return 1
+    done
+    # Boundaries that are accepted: 1000 bytes, parentheses and quotes.
+    local long1000; long1000="$(printf 'a%.0s' $(seq 1 1000))"
+    for c in "$long1000" 'python -c "print(6+7)"' "echo 'a (b)'"; do
+        wopt 1 --allow-command "$c"
+        [[ $WOPT_CODE -eq 0 ]] || { printf 'rejected: %q\n' "$c" >&2; return 1; }
+    done
+    # Files: bad line, too many, missing file, more than once.
+    printf 'ok one\na*b\n' >"$ROOT/allow_bad.txt"
+    wopt 1 --allow-command-file "$ROOT/allow_bad.txt"
+    [[ $WOPT_CODE -eq 1 && ! -e "$ROOT/argv" ]] || return 1
+    for i in $(seq 1 11); do printf 'cmd %s\n' "$i"; done >"$ROOT/allow_11.txt"
+    wopt 1 --allow-command-file "$ROOT/allow_11.txt"
+    [[ $WOPT_CODE -eq 1 && ! -e "$ROOT/argv" ]] || return 1
+    head -n 10 "$ROOT/allow_11.txt" >"$ROOT/allow_10.txt"
+    wopt 1 --allow-command-file "$ROOT/allow_10.txt"
+    [[ $WOPT_CODE -eq 0 ]] || return 1
+    # 10 in the file plus 1 more makes 11 in total
+    wopt 1 --allow-command-file "$ROOT/allow_10.txt" --allow-command 'one more'
+    [[ $WOPT_CODE -eq 1 && ! -e "$ROOT/argv" ]] || return 1
+    wopt 1 --allow-command-file "$ROOT/no_such_allow_file.txt"
+    [[ $WOPT_CODE -eq 1 && ! -e "$ROOT/argv" ]] || return 1
+    wopt 1 --allow-command a --allow-command b
+    [[ $WOPT_CODE -eq 1 && ! -e "$ROOT/argv" ]] || return 1
+    wopt 1 --allow-command-file "$ROOT/allow_10.txt" --allow-command-file "$ROOT/allow_10.txt"
+    [[ $WOPT_CODE -eq 1 && ! -e "$ROOT/argv" ]]
+}
+t_allow_command_no_leftovers() {
+    # A rejected command leaves no temporary file behind and starts no agy.
+    rm -rf "$ROOT/atmp"; mkdir -p "$ROOT/atmp"
     export FAKE_AGY_OUTPUT=ok
     rm -f "$ROOT/argv"
-    set +e; out="$(ANTIGRAVITY_ALLOW_DANGEROUS=1 PATH="$ROOT/bin:$PATH" bash "$WRAPPER" --prompt hi --dangerously-skip-permissions 2>/dev/null)"; code=$?; set -e
-    [[ $code -eq 1 && "$out" == *'[ANTIGRAVITY_WRAPPER_ERROR]'*'Unknown option'* && ! -e "$ROOT/argv" ]]
+    set +e
+    TMPDIR="$ROOT/atmp" ANTIGRAVITY_ALLOW_DANGEROUS=1 PATH="$ROOT/bin:$PATH" bash "$WRAPPER" --prompt hi --allow-command 'a*b' >/dev/null 2>&1
+    local c1=$?
+    TMPDIR="$ROOT/atmp" PATH="$ROOT/bin:$PATH" env -u ANTIGRAVITY_ALLOW_DANGEROUS bash "$WRAPPER" --prompt hi --allow-command 'ok' >/dev/null 2>&1
+    local c2=$?
+    set -e
+    [[ $c1 -eq 1 && $c2 -eq 1 && ! -e "$ROOT/argv" ]] &&
+        [[ -z "$(find "$ROOT/atmp" -mindepth 1 -print -quit)" ]]
+}
+t_allow_command_settings() {
+    export FAKE_AGY_OUTPUT=ok FAKE_AGY_SETTINGS_COPY="$ROOT/settings_copy_allow"
+    local want got
+    # Default mode: quotes, backslashes and parentheses are escaped as JSON.
+    rm -f "$ROOT/settings_copy_allow"
+    wopt 1 --allow-command 'python -c "print(6*7)"' 2>/dev/null
+    # (the command above contains '*', so it must have been rejected)
+    [[ $WOPT_CODE -eq 1 && ! -e "$ROOT/settings_copy_allow" ]] || { unset FAKE_AGY_SETTINGS_COPY; return 1; }
+    wopt 1 --allow-command 'python -c "print(6+7)" C:\tmp\x (a)'
+    [[ $WOPT_CODE -eq 0 ]] || { unset FAKE_AGY_SETTINGS_COPY; return 1; }
+    want='{"agentMode":"","permissions":{"allow":["command(python -c \"print(6+7)\" C:\\tmp\\x (a))"]}}'
+    got="$(cat "$ROOT/settings_copy_allow")"
+    [[ "$got" == "$want" ]] || { printf 'got: %s\nwant: %s\n' "$got" "$want" >&2; unset FAKE_AGY_SETTINGS_COPY; return 1; }
+    # accept-edits keeps its own structure; the file (BOM, CRLF, blank lines) and the option are summed up.
+    printf '\xef\xbb\xbfls -la\r\n\r\n  \r\necho "q"\r\nlast no newline' >"$ROOT/allow_mixed.txt"
+    rm -f "$ROOT/settings_copy_allow"
+    wopt 1 --agent-mode accept-edits --allow-command-file "$ROOT/allow_mixed.txt" --allow-command 'git status'
+    unset FAKE_AGY_SETTINGS_COPY
+    [[ $WOPT_CODE -eq 0 ]] || return 1
+    want='{"permissions":{"allow":["command(git status)","command(ls -la)","command(echo \"q\")","command(last no newline)"]}}'
+    got="$(cat "$ROOT/settings_copy_allow")"
+    [[ "$got" == "$want" ]] || { printf 'got: %s\nwant: %s\n' "$got" "$want" >&2; return 1; }
+    grep -qF 'allow_commands=4 dangerous=0' "$ROOT/wopt_err"
+}
+# Whitespace at the ends, invisible/format characters and C1 controls are matched on UTF-8 bytes, whatever the locale.
+t_allow_command_unicode_chars() {
+    export FAKE_AGY_OUTPUT=ok
+    local loc hex seq
+    local edge=(c2a0 e19a80 e28080 e28081 e28082 e28083 e28084 e28085 e28086 e28087 e28088 e28089 e2808a e280a8 e280a9 e280af e2819f e38080)
+    local invisible=(e2808b e2808c e2808d e2808e e2808f e280aa e280ab e280ac e280ad e280ae e281a0 e281a1 e281a2 e281a3 e281a4 e281a6 e281a7 e281a8 e281a9 efbbbf)
+    local fine=(e28090 e281a5 c3a9 c2a1 e38182 f09f9880)
+    local c1=(c280 c285 c29f)
+    hexseq() { printf "$(printf '%s' "$1" | sed 's/../\\x&/g')"; }
+    for loc in C C.UTF-8 ja_JP.UTF-8; do
+        for hex in "${edge[@]}"; do
+            seq="$(hexseq "$hex")"
+            LC_ALL="$loc" wopt 1 --allow-command "a${seq}"; [[ $WOPT_CODE -eq 1 && ! -e "$ROOT/argv" ]] || { echo "trailing $hex ($loc)" >&2; return 1; }
+            LC_ALL="$loc" wopt 1 --allow-command "${seq}a"; [[ $WOPT_CODE -eq 1 && ! -e "$ROOT/argv" ]] || { echo "leading $hex ($loc)" >&2; return 1; }
+            LC_ALL="$loc" wopt 1 --allow-command "a${seq}b"; [[ $WOPT_CODE -eq 0 ]] || { echo "inner $hex ($loc)" >&2; return 1; }
+        done
+        for hex in "${invisible[@]}" "${c1[@]}"; do
+            seq="$(hexseq "$hex")"
+            LC_ALL="$loc" wopt 1 --allow-command "a${seq}b"; [[ $WOPT_CODE -eq 1 && ! -e "$ROOT/argv" ]] || { echo "invisible $hex ($loc)" >&2; return 1; }
+        done
+        for hex in "${fine[@]}"; do
+            seq="$(hexseq "$hex")"
+            LC_ALL="$loc" wopt 1 --allow-command "a${seq}b"; [[ $WOPT_CODE -eq 0 ]] || { echo "fine $hex ($loc)" >&2; return 1; }
+            LC_ALL="$loc" wopt 1 --allow-command "${seq}"; [[ $WOPT_CODE -eq 0 ]] || { echo "fine alone $hex ($loc)" >&2; return 1; }
+        done
+    done
+    # File: a BOM on the first line is dropped before the check, a BOM anywhere else is rejected; a line of only NBSP is not blank.
+    { printf '\xef\xbb\xbf'; printf 'ls\n'; } >"$ROOT/allow_bom1.txt"
+    wopt 1 --allow-command-file "$ROOT/allow_bom1.txt"; [[ $WOPT_CODE -eq 0 ]] || return 1
+    { printf 'ls\n'; printf '\xef\xbb\xbfls\n'; } >"$ROOT/allow_bom2.txt"
+    wopt 1 --allow-command-file "$ROOT/allow_bom2.txt"; [[ $WOPT_CODE -eq 1 && ! -e "$ROOT/argv" ]] || return 1
+    { printf 'ls\n'; printf '\xc2\xa0\n'; } >"$ROOT/allow_nbsp.txt"
+    wopt 1 --allow-command-file "$ROOT/allow_nbsp.txt"; [[ $WOPT_CODE -eq 1 && ! -e "$ROOT/argv" ]]
+}
+t_allow_command_byte_length() {
+    export FAKE_AGY_OUTPUT=ok
+    local loc rep a_1000 a_1001 ja333 emoji250
+    rep() { local i out=''; for ((i = 0; i < $2; i++)); do out+="$1"; done; printf '%s' "$out"; }
+    a_1000="$(rep a 1000)"; a_1001="$(rep a 1001)"
+    ja333="$(rep "$(printf '\xe3\x81\x82')" 333)"; emoji250="$(rep "$(printf '\xf0\x9f\x98\x80')" 250)"
+    for loc in C C.UTF-8 ja_JP.UTF-8; do
+        LC_ALL="$loc" wopt 1 --allow-command "$a_1000"; [[ $WOPT_CODE -eq 0 ]] || { echo "ascii 1000 ($loc)" >&2; return 1; }
+        LC_ALL="$loc" wopt 1 --allow-command "$a_1001"; [[ $WOPT_CODE -eq 1 && ! -e "$ROOT/argv" ]] || { echo "ascii 1001 ($loc)" >&2; return 1; }
+        LC_ALL="$loc" wopt 1 --allow-command "$ja333"; [[ $WOPT_CODE -eq 0 ]] || { echo "ja 999 ($loc)" >&2; return 1; }
+        LC_ALL="$loc" wopt 1 --allow-command "${ja333}a"; [[ $WOPT_CODE -eq 0 ]] || { echo "ja 1000 ($loc)" >&2; return 1; }
+        LC_ALL="$loc" wopt 1 --allow-command "${ja333}aa"; [[ $WOPT_CODE -eq 1 && ! -e "$ROOT/argv" ]] || { echo "ja 1001 ($loc)" >&2; return 1; }
+        LC_ALL="$loc" wopt 1 --allow-command "${ja333}$(printf '\xe3\x81\x82')"; [[ $WOPT_CODE -eq 1 && ! -e "$ROOT/argv" ]] || { echo "ja 1002 ($loc)" >&2; return 1; }
+        LC_ALL="$loc" wopt 1 --allow-command "$emoji250"; [[ $WOPT_CODE -eq 0 ]] || { echo "emoji 1000 ($loc)" >&2; return 1; }
+        LC_ALL="$loc" wopt 1 --allow-command "${emoji250}$(printf '\xf0\x9f\x98\x80')"; [[ $WOPT_CODE -eq 1 && ! -e "$ROOT/argv" ]] || { echo "emoji 1004 ($loc)" >&2; return 1; }
+    done
+    printf '%s\n' "$a_1001" >"$ROOT/allow_long.txt"
+    wopt 1 --allow-command-file "$ROOT/allow_long.txt"; [[ $WOPT_CODE -eq 1 && ! -e "$ROOT/argv" ]]
+}
+t_exec_opt_in_before_early_exits() {
+    export FAKE_AGY_OUTPUT=ok
+    local opt m
+    rm -f "$ANTIGRAVITY_WRAPPER_CONFIG"
+    for m in --show-model "--set-model|some/model"; do
+        for opt in "--allow-command|ok" "--dangerously-skip-permissions" "--allow-command|a*b"; do
+            for envval in - 1; do
+                local margs=("${m%%|*}"); [[ "$m" != *'|'* ]] || margs+=("${m#*|}")
+                local oargs=("${opt%%|*}"); [[ "$opt" != *'|'* ]] || oargs+=("${opt#*|}")
+                wopt "$envval" "${margs[@]}" "${oargs[@]}"
+                [[ $WOPT_CODE -eq 1 && ! -e "$ROOT/argv" && ! -e "$ANTIGRAVITY_WRAPPER_CONFIG" ]] || { echo "early exit not blocked: $m $opt env=$envval" >&2; return 1; }
+                grep -qF '[ANTIGRAVITY_WRAPPER_ERROR]' "$ROOT/wopt_out" || return 1
+            done
+        done
+    done
+    # without the key the message is about the key; with a valid opt-in the combination itself is refused
+    wopt - --show-model --allow-command ok; grep -qF 'ANTIGRAVITY_ALLOW_DANGEROUS=1' "$ROOT/wopt_out" || return 1
+    wopt 1 --show-model --allow-command ok; grep -qF 'cannot be combined' "$ROOT/wopt_out" || return 1
+    wopt 1 --show-model --allow-command 'a*b'; grep -qF 'wildcards' "$ROOT/wopt_out" || return 1
+    # plain --show-model is untouched
+    wopt - --show-model; [[ $WOPT_CODE -eq 0 ]]
+}
+t_validate_exec_opt_in_only() {
+    export FAKE_AGY_OUTPUT=ok
+    rm -rf "$ROOT/vtmp"; mkdir -p "$ROOT/vtmp"
+    rm -f "$ROOT/argv"
+    local code
+    set +e
+    TMPDIR="$ROOT/vtmp" ANTIGRAVITY_ALLOW_DANGEROUS=1 PATH="$ROOT/bin:$PATH" bash "$WRAPPER" --validate-exec-opt-in-only --allow-command 'ok' --dangerously-skip-permissions >"$ROOT/v_out" 2>&1; code=$?
+    [[ $code -eq 0 && ! -s "$ROOT/v_out" ]] || { set -e; return 1; }
+    TMPDIR="$ROOT/vtmp" ANTIGRAVITY_ALLOW_DANGEROUS=1 PATH="$ROOT/bin:$PATH" bash "$WRAPPER" --validate-exec-opt-in-only --allow-command 'a*b' >"$ROOT/v_out" 2>&1; code=$?
+    [[ $code -eq 1 ]] || { set -e; return 1; }
+    TMPDIR="$ROOT/vtmp" PATH="$ROOT/bin:$PATH" env -u ANTIGRAVITY_ALLOW_DANGEROUS bash "$WRAPPER" --validate-exec-opt-in-only --allow-command 'ok' >"$ROOT/v_out" 2>&1; code=$?
+    set -e
+    [[ $code -eq 1 ]] && grep -qF 'ANTIGRAVITY_ALLOW_DANGEROUS=1' "$ROOT/v_out" &&
+        [[ -z "$(find "$ROOT/vtmp" -mindepth 1 -print -quit)" && ! -e "$ROOT/argv" ]]
+}
+t_dangerous_twice_rejected() {
+    export FAKE_AGY_OUTPUT=ok
+    wopt 1 --dangerously-skip-permissions --dangerously-skip-permissions
+    [[ $WOPT_CODE -eq 1 && ! -e "$ROOT/argv" ]] && grep -qF 'only once' "$ROOT/wopt_out"
+}
+t_allow_and_dangerous_together() {
+    export FAKE_AGY_OUTPUT=ok FAKE_AGY_SETTINGS_COPY="$ROOT/settings_copy_both"
+    rm -f "$ROOT/settings_copy_both"
+    wopt 1 --allow-command 'echo hi' --dangerously-skip-permissions
+    unset FAKE_AGY_SETTINGS_COPY
+    [[ $WOPT_CODE -eq 0 ]] || return 1
+    grep -qx -- '--dangerously-skip-permissions' "$ROOT/argv" || return 1
+    [[ "$(cat "$ROOT/settings_copy_both")" == '{"agentMode":"","permissions":{"allow":["command(echo hi)"]}}' ]] || return 1
+    grep -qF 'allow_commands=1 dangerous=1' "$ROOT/wopt_err"
+}
+t_allow_command_utf8_strict() {
+    export FAKE_AGY_OUTPUT=ok
+    local bad p i=0 loc
+    for bad in '\xc3' '\x80' '\xc0\x80' '\xc1\xbf' '\xe0\x80\x80' '\xed\xa0\x80' '\xf4\x90\x80\x80' '\xf5\x80\x80\x80' '\xff' '\xe3\x81' 'a\xe3\x81\x82\x82' '\xf0\x80\x80\x80'; do
+        i=$((i + 1)); p="$ROOT/allow_badutf8_$i.txt"
+        for loc in C C.UTF-8; do
+            { printf 'ls\n'; printf "$bad"; printf '\n'; } >"$p"
+            LC_ALL="$loc" wopt 1 --allow-command-file "$p"
+            [[ $WOPT_CODE -eq 1 && ! -e "$ROOT/argv" ]] && grep -qF 'not valid UTF-8' "$ROOT/wopt_out" || { echo "invalid UTF-8 #$i accepted ($loc)" >&2; return 1; }
+        done
+        { printf 'ls\n '; printf "$bad"; printf '\n'; } >"$p"      # also on an otherwise blank-looking line
+        wopt 1 --allow-command-file "$p"
+        [[ $WOPT_CODE -eq 1 && ! -e "$ROOT/argv" ]] || { echo "invalid UTF-8 #$i (blank-ish) accepted" >&2; return 1; }
+        wopt 1 --allow-command "$(printf "a$bad")"
+        [[ $WOPT_CODE -eq 1 && ! -e "$ROOT/argv" ]] || { echo "invalid UTF-8 arg #$i accepted" >&2; return 1; }
+    done
+    { printf 'ls\n'; printf '\xe3\x81\x82\xf0\x9f\x98\x80\xc3\xa9\n'; } >"$ROOT/allow_utf8_ok.txt"
+    wopt 1 --allow-command-file "$ROOT/allow_utf8_ok.txt"; [[ $WOPT_CODE -eq 0 ]] || return 1
+    printf 'a\rb\n' >"$ROOT/allow_cr.txt"
+    wopt 1 --allow-command-file "$ROOT/allow_cr.txt"; [[ $WOPT_CODE -eq 1 && ! -e "$ROOT/argv" ]] || return 1
+    printf 'a\000b\n' >"$ROOT/allow_nul.txt"
+    wopt 1 --allow-command-file "$ROOT/allow_nul.txt"; [[ $WOPT_CODE -eq 1 && ! -e "$ROOT/argv" ]] && grep -qF 'NUL' "$ROOT/wopt_out"
+}
+t_validate_only_needs_opt_in_alone() {
+    local code o
+    set +e
+    ANTIGRAVITY_ALLOW_DANGEROUS=1 bash "$WRAPPER" --validate-exec-opt-in-only >"$ROOT/v_out" 2>&1; code=$?
+    set -e
+    [[ $code -eq 1 ]] && grep -qF 'requires' "$ROOT/v_out" || return 1
+    printf 'hi' >"$ROOT/vo_file.txt"
+    for o in "--prompt|x" "--prompt-file|$ROOT/vo_file.txt" "--context-file|$ROOT/vo_file.txt" "--attachment|$ROOT/vo_file.txt" "--model|m" "--workdir|$ROOT/work" "--cd|$ROOT/work" "--timeout|5" "--print-timeout|5" "--agent-mode|accept-edits" "--set-model|some/model" "--show-model" "--sandbox"; do
+        set +e
+        if [[ "$o" == *'|'* ]]; then
+            ANTIGRAVITY_ALLOW_DANGEROUS=1 bash "$WRAPPER" --validate-exec-opt-in-only --allow-command ok "${o%%|*}" "${o#*|}" >"$ROOT/v_out" 2>&1; code=$?
+        else
+            ANTIGRAVITY_ALLOW_DANGEROUS=1 bash "$WRAPPER" --validate-exec-opt-in-only --allow-command ok "$o" >"$ROOT/v_out" 2>&1; code=$?
+        fi
+        set -e
+        [[ $code -eq 1 ]] && grep -qF 'cannot be combined with other options' "$ROOT/v_out" || { echo "not refused: $o" >&2; return 1; }
+    done
+    ANTIGRAVITY_ALLOW_DANGEROUS=1 bash "$WRAPPER" --validate-exec-opt-in-only --dangerously-skip-permissions >/dev/null 2>&1
+}
+t_key_not_passed_to_agy() {
+    export FAKE_AGY_OUTPUT=ok FAKE_AGY_ENV_FILE="$ROOT/env_seen"
+    local opt
+    for opt in "--allow-command|echo hi" "--dangerously-skip-permissions"; do
+        rm -f "$ROOT/env_seen"
+        if [[ "$opt" == *'|'* ]]; then wopt 1 "${opt%%|*}" "${opt#*|}"; else wopt 1 "$opt"; fi
+        [[ $WOPT_CODE -eq 0 && -f "$ROOT/env_seen" && "$(cat "$ROOT/env_seen")" == '<unset>' ]] || { unset FAKE_AGY_ENV_FILE; return 1; }
+    done
+    unset FAKE_AGY_ENV_FILE
 }
 t_invalid_media_cleanup() {
     mkdir -p "$ROOT/media-tmp"
@@ -890,6 +1165,20 @@ check ordered_mixed_media_staging t_media
 check exit_code_and_sentinel t_exit
 check empty_output_sentinel t_empty
 check dangerous_flag_rejected t_danger_rejected
+check dangerous_env_not_needed_by_default t_danger_env_not_needed_by_default
+check dangerous_flag_passed t_dangerous_flag_passed
+check allow_command_validation t_allow_command_validation
+check allow_command_no_leftovers t_allow_command_no_leftovers
+check allow_command_settings t_allow_command_settings
+check allow_command_unicode_chars t_allow_command_unicode_chars
+check allow_command_byte_length t_allow_command_byte_length
+check exec_opt_in_before_early_exits t_exec_opt_in_before_early_exits
+check validate_exec_opt_in_only t_validate_exec_opt_in_only
+check dangerous_twice_rejected t_dangerous_twice_rejected
+check allow_and_dangerous_together t_allow_and_dangerous_together
+check allow_command_utf8_strict t_allow_command_utf8_strict
+check validate_only_needs_opt_in_alone t_validate_only_needs_opt_in_alone
+check key_not_passed_to_agy t_key_not_passed_to_agy
 check invalid_media_cleanup t_invalid_media_cleanup
 check model_resolution t_model
 check parent_timeout t_timeout

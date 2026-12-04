@@ -4,6 +4,7 @@ set -euo pipefail
 : "${FAKE_AGY_STDIN:?FAKE_AGY_STDIN is required}"
 printf '%s\n' "$@" >"$FAKE_AGY_ARGV"
 cat >"$FAKE_AGY_STDIN"
+if [[ -n "${FAKE_AGY_ENV_FILE:-}" ]]; then printf "%s" "${ANTIGRAVITY_ALLOW_DANGEROUS-<unset>}" >"$FAKE_AGY_ENV_FILE"; fi
 if [[ -n "${FAKE_AGY_SETTINGS_COPY:-}" ]]; then
     prev=""
     for arg in "$@"; do
@@ -14,6 +15,13 @@ fi
 if [[ -n "${FAKE_AGY_WRITE_FILE:-}" ]]; then
     printf '%s\n' "${FAKE_AGY_WRITE_CONTENT:-fake change}" >"$FAKE_AGY_WRITE_FILE"
 fi
+if [[ -n "${FAKE_AGY_LINK:-}" ]]; then
+    # FAKE_AGY_LINK="<link path>|<target>": (re)creates a native symbolic link (MSYS: needs winsymlinks:nativestrict)
+    rm -rf -- "${FAKE_AGY_LINK%%|*}"
+    MSYS=winsymlinks:nativestrict ln -s -- "${FAKE_AGY_LINK#*|}" "${FAKE_AGY_LINK%%|*}"
+fi
+[[ -z "${FAKE_AGY_MKDIR:-}" ]] || mkdir -p -- "$FAKE_AGY_MKDIR"
+[[ -z "${FAKE_AGY_RMDIR:-}" ]] || rm -rf -- "$FAKE_AGY_RMDIR"
 [[ -z "${FAKE_AGY_SLEEP:-}" ]] || sleep "$FAKE_AGY_SLEEP"
 [[ -z "${FAKE_AGY_STDERR:-}" ]] || printf '%s\n' "$FAKE_AGY_STDERR" >&2
 

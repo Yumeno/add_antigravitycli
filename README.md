@@ -112,8 +112,8 @@ Claude Codeでは `/ask-antigravity ...` のように呼び出します。
 
 - プロンプトはコマンドラインへ直接展開せず、wrapperが安全な入力経路でCLIへ渡します。
 - wrapperは値を取らないboolean `agy --sandbox` を常に有効化します。`read-only` や `workspace-write` のようなmode値は渡しません。
-- wrapperは常に、wrapper所有の一時settingsファイル(作業ディレクトリの外、実行後に削除)を `agy --settings` に渡し、`permissions.allow` を空に固定します。ユーザーの agy 設定の allow リストは headless 実行に持ち込まれず、シェルコマンドはどのモードでも拒否されます。ユーザー設定の `permissions.deny` は引き続き有効です。実測したのはユーザー設定ファイル `~/.gemini/antigravity-cli/settings.json` で(1.5.22)、`~/.gemini/config/` 配下など、ほかの設定経路は未検証です。また、固定するのは `permissions.allow` だけです。ユーザーが `/config` で Tool Permission(`proceed-in-sandbox` / `always-proceed`)や Non-Workspace Access を緩めている場合の挙動は未検証です。
-- wrapperはAgent Modeを固定します。既定は Default で、同じ一時settingsファイルの `agentMode` で指定します(`accept-edits` は `--mode` と `permissions.allow` 空のsettingsを併用)。Default ではファイルの編集とシェルコマンドに承認が必要で、非対話実行では承認できないため自動拒否されます。つまり実質的に読み取り専用として動きます(1.5.21 で実測したのは編集の拒否。シェルコマンドの拒否は、1.5.21 では accept-edits で、1.5.22 では両モードで実測)。`antigravity-implement` は `accept-edits`(`agy --mode accept-edits`)を使い、ワークスペース内の編集だけが承認なしで通ります。切り替えは `-AgentMode` / `--agent-mode`(許可値は `default` と `accept-edits` のみ)。ワークスペース外のファイルアクセスはagyの権限判定で拒否されますが、OSの一時ディレクトリ(`%TEMP%` 等)はagy側の扱いにより対象外です。
+- wrapperは常に、wrapper所有の一時settingsファイル(作業ディレクトリの外、実行後に削除)を `agy --settings` に渡し、既定では `permissions.allow` を空に固定します。ユーザーの agy 設定の allow リストは headless 実行に持ち込まれず、既定ではシェルコマンドはどのモードでも拒否されます(例外は下の「コマンド実行のopt-in」)。ユーザー設定の `permissions.deny` は引き続き有効です(既定の場合。opt-in との組み合わせは未測定)。実測したのはユーザー設定ファイル `~/.gemini/antigravity-cli/settings.json` で(1.5.22)、`~/.gemini/config/` 配下など、ほかの設定経路は未検証です。また、上書きするのは `permissions.allow` だけです。ユーザーが `/config` で Tool Permission(`proceed-in-sandbox` / `always-proceed`)や Non-Workspace Access を緩めている場合の挙動は未検証です。
+- wrapperはAgent Modeを固定します。既定は Default で、同じ一時settingsファイルの `agentMode` で指定します(`accept-edits` は `--mode` とsettingsを併用。settingsの `permissions.allow` は既定では空)。Default ではファイルの編集とシェルコマンドに承認が必要で、非対話実行では承認できないため自動拒否されます。つまり既定では、実質的に読み取り専用として動きます(下記のコマンド実行の opt-in を使うと、この前提は成り立ちません)(1.5.21 で実測したのは編集の拒否。シェルコマンドの拒否は、1.5.21 では accept-edits で、1.5.22 では両モードで実測)。`antigravity-implement` は `accept-edits`(`agy --mode accept-edits`)を使い、既定ではワークスペース内の編集だけが承認なしで通ります。切り替えは `-AgentMode` / `--agent-mode`(許可値は `default` と `accept-edits` のみ)。既定では、ワークスペース外のファイルアクセスはagyの権限判定で拒否されますが、OSの一時ディレクトリ(`%TEMP%` 等)はagy側の扱いにより対象外です。
 - コンテキストは依頼に必要な範囲だけを外部サービスへ送信します。
 - `-Timeout` / `--timeout` は agy に作業させる時間で、`agy --print-timeout` に渡します。wrapper は agy の終了処理(結果出力後に最大30秒)を待つため、親側の強制終了はその時間に35秒を足した時点で行います(bash版で `--print-timeout` を別指定した場合は、その値に35秒を足します)。タイムアウトは終了コード2と `[ANTIGRAVITY_WRAPPER_ERROR] agy ... timed out after ...` で報告します。agy 側の打ち切り(終了コード3、`finished_reason` が `print_timeout`)も同じ扱いで、部分応答があれば先に出力します。タイムアウト以外の agy の終了コード3(API・agent エラー)は終了コード3のまま、`AGY_ERROR` の内容をエラー行に含めます。
 - agy の子孫プロセス(コマンド・MCP・サブエージェントなど)が stdout / stderr を握ったまま残っても、wrapper は出力の読み取りを待ち続けません(issue #31)。残った子孫プロセス自体は止めません。
@@ -124,10 +124,65 @@ Claude Codeでは `/ask-antigravity ...` のように呼び出します。
 - mediaは元ファイルを直接workspaceへ公開せず、wrapper所有の一時workspaceへcopyします。順序、元ファイル名、MIME、byte数をmanifest化します。
 - ディレクトリ、symlink / reparse point、認識できない形式を拒否します。未検証形式を暗黙変換しません。
 - helperの失敗sentinelとLLM回答を区別します。wrapper は `agy --output-format stream-json` を逐次解析して本文を到着順に出力し(tool の開始・完了は stderr の `ANTIGRAVITY: tool=...` 行)、headless で自動拒否された tool 権限(`denied_actions`)を `[ANTIGRAVITY_DENIED_ACTIONS]` 行で常に可視化します。応答が空で拒否がある場合は `[ANTIGRAVITY_WRAPPER_ERROR]` で失敗します。
-- 実装委任前にclean treeとsnapshotを確認し、実行後はGit diffとテストを呼び出し元が独立検収します。wrapper が Agent Mode を Default / accept-edits に固定するため、非対話実行では agent のシェルコマンドは自動拒否されます(1.5.21 で実測)。wrapper が `permissions.allow` を空に固定するため、ユーザーの agy 設定(`~/.gemini/antigravity-cli/settings.json`)の `allow` に関係なく拒否されます(1.5.22 で実測)。そのためテストは呼び出し元が実行し、失敗ログを添えて同じセッションで再委任します（helper はセッションが記録した差分以外の変更があれば停止します）。
+- 実装委任前にclean treeとsnapshotを確認し、実行後はGit diffとテストを呼び出し元が独立検収します。wrapper が Agent Mode を Default / accept-edits に固定するため、既定では非対話実行で agent のシェルコマンドは自動拒否されます(1.5.21 で実測)。既定では wrapper が `permissions.allow` を空に固定するため、ユーザーの agy 設定(`~/.gemini/antigravity-cli/settings.json`)の `allow` に関係なく拒否されます(1.5.22 で実測)。既定では agent はテストを実行できないため、テストは呼び出し元が実行し、失敗ログを添えて同じセッションで再委任します（helper はセッションが記録した差分以外の変更があれば停止します）。
+- implement helper は、agy を起動する前に `.git/config`、`.git/config.worktree`、`.git/hooks/` 配下のファイルのハッシュを記録し、agy の終了後に git を一度も呼ばずにファイルを直接読んで比べます。ファイルの追加・削除・変更があれば、変わったファイルを示して `[ANTIGRAVITY_GIT_CONFIG_CHANGED]` と終了コード6で止まり、helper 側の検証(verify)もセッションの更新もしません(作業ツリーはそのまま残します)。書き換えられた設定(`core.fsmonitor` など)や hook は、誰かが次に git を実行した時点でコードを実行し得るためです。opt-in の有無に関係なく、毎回(継続委任の各ラウンドも)行います。`.git/hooks/` 配下のシンボリックリンクやジャンクションは辿らず、リンク先の文字列を比べます。`.git` がファイルの worktree では、その指す先を辿り、`.git` ファイルと `commondir` も比べます。記録や比較に失敗したときも止まります(agy の起動前なら `[ANTIGRAVITY_GIT_GUARD_FAILED]` と終了コード7で agy を起動しない。起動後なら変化ありと同じく終了コード6)。`.git/config` などが `include.path` / `includeIf.<条件>.path` で読み込むファイルも、条件を評価せずに辿って比べます(入れ子は深さ10まで。存在しない読み込み先は、後から作られたら検出します)。この解析は git を使わず独自に行うため、git が受け付ける書式でも読めなければ止まります(`%(prefix)/` や `~user/` で始まるパスも止まります)。`.git/info/` 配下、`~/.gitconfig`、環境変数による git の設定は対象外です。実行前から `core.hooksPath` で `.git/hooks` 以外のディレクトリを hook に指定している場合、そのディレクトリの変更は検出しません(作業ツリー内なら、作業ツリーの差分として検収で確認してください)。`core.hooksPath` を新たに書き足す変更は、config の変化として検出します。
 - 実装委任時の共通制約は `scripts/antigravity-implement-safety.txt` で管理します。
 - Windows の `.cmd` / `.bat` dispatch では、`WorkDir` などの引数にcmd.exe特殊文字を含めないでください。該当する入力はfail-closedで拒否します。
-- commit、push、PR作成、既存変更の破棄、権限拡大は自動実行しません。
+- commit、push、PR作成、既存変更の破棄、権限拡大は自動実行しません(コマンド実行の opt-in は、ユーザーの指示と呼び出しごとの鍵が必要です)。
+
+### コマンド実行のopt-in
+
+既定(`permissions.allow` を空に固定し、コマンドを実行させない)は変わりません。そのうえで、自己責任の opt-in を2つ用意しています(issue #34)。wrapper と implement helper の ps1 版・sh 版に、同じ形で用意しています。
+
+| 目的 | PowerShell | bash |
+|---|---|---|
+| 許可するコマンドを1件指定 | `-AllowCommand "<コマンド>"` | `--allow-command "<コマンド>"` |
+| 複数指定(UTF-8、1行1コマンド、空行と ASCII のスペース・タブだけの行は無視、BOM・CRLF可) | `-AllowCommandFile <path>` | `--allow-command-file <path>` |
+| 承認そのものを外す(agy の `--dangerously-skip-permissions` を渡す) | `-DangerouslySkipPermissions` | `--dangerously-skip-permissions` |
+
+- 許可したコマンドは、一時settingsの `permissions.allow` に `command(<コマンド>)` として入ります。照合はコマンド全体の完全一致を想定しています。根拠は `docs/work-log/2026-12-03-pin-empty-allow.md` で試した範囲だけで、agy の仕様として保証されたものではありません。引数を足したものや、`;`・`&&` でつないだものが拒否されるかは未検証です。引用符とバックスラッシュは、JSONとして正しくエスケープします。
+- wrapper では、opt-in を `-SetModel` / `-ShowModel`(`--set-model` / `--show-model`)と同時には使えません(終了コード1)。
+- 各オプションは1回まで指定できます(ps1 版は同じパラメータを繰り返せないため、sh 版も揃えています)。`-AllowCommand` と `-AllowCommandFile` を併用すると合算されます。`-DangerouslySkipPermissions` との併用もでき、その場合は承認がすべて外れます。
+- ps1 版に引用符を含むコマンドを渡すときは、`-AllowCommandFile` を使ってください。Windows PowerShell 5.1 では、呼び出し元から ps1 へ引数を渡す時点で引用符が崩れることがあります(helper から wrapper への受け渡しは helper が一時ファイルで吸収しますが、呼び出し元から helper への受け渡しは吸収できません)。
+- 鍵が無い(または `1` 以外の)ときや、入力の検証に違反したときは、agy を起動せずに終了コード1で終わります。wrapper の一時settings、helper の snapshot・セッションの記録・lock は作りません(helper が許可リストをまとめる一時ファイルは作りますが、終了時に削除します)。拒否するのは次のとおりです。
+  - 制御文字(改行・タブを含む)と、不可視の書式文字(ゼロ幅文字、双方向の制御文字など)
+  - 空文字、前後の空白(全角空白などを含む)
+  - `*` を含むもの(1 文字として照合されるのか、ワイルドカードとして扱われるのかを判別できなかったため)
+  - `regex:` で始まるもの(大文字小文字を区別しない)
+  - 1件が UTF-8 で 1000 バイトを超えるもの、合計 11 件以上
+- 括弧と引用符は許可します。agy 1.5.22 で、`command(python -c "print(6*7)")` を一時設定で直接渡したとき、そのコマンドが実行されました。このコマンド自体は `*` を含むので、このツールでは拒否されます。
+- **環境変数の鍵**: どちらの opt-in も、環境変数 `ANTIGRAVITY_ALLOW_DANGEROUS` が厳密に `1` のときだけ有効です。環境変数だけを設定しても、opt-in のオプションを指定しない限り何も変わりません(オプションを指定しないときは、この環境変数を見ません)。呼び出しのたびに、コマンドの前に付けてください。
+  - bash から: `ANTIGRAVITY_ALLOW_DANGEROUS=1 bash .../antigravity-implement.sh ...`。ps1 版も `ANTIGRAVITY_ALLOW_DANGEROUS=1 powershell -ExecutionPolicy Bypass -NoProfile -File .../antigravity-implement.ps1 ...` と書けます。
+  - PowerShell から: `try { $env:ANTIGRAVITY_ALLOW_DANGEROUS='1'; powershell -ExecutionPolicy Bypass -NoProfile -File ... } finally { Remove-Item Env:ANTIGRAVITY_ALLOW_DANGEROUS -ErrorAction SilentlyContinue }`。中断されても、環境変数をセッションに残さないためです。
+- この鍵は、呼び出し側の承認の仕組みと組み合わせて初めて効くもので、閉じ込めではありません。
+  - 前提は、呼び出し側が「許可済みのコマンドを前方一致で照合し、環境変数を前に付けたコマンドを自動では許可しない」ことです。Claude Code の許可設定がこれに当たります。このとき、使うたびに人の承認が要ります。
+  - 承認の画面で「今後は常に許可」を選んだ場合や、環境変数を常に設定している場合、承認は省かれます。Claude Code の auto mode のように、許可の判断を自動で行う設定でも、確認なしで通ることがあります(この PR の動作確認では、auto mode で確認なしに実行されました)。これらは自己責任です。
+  - 別のエージェントや端末から直接実行するときは、その環境の承認の仕組み次第です。
+- 起動時の情報行(stderr の `ANTIGRAVITY: workdir=...`)に `allow_commands=<件数> dangerous=<0|1>` を表示します。
+- `-AllowCommandFile` が空、または空白だけの行しかないときは、0 件の opt-in として扱います(`allow` は空のまま。鍵は必要)。同じコマンドを重ねて書いた場合も1件ずつ数え、そのまま `allow` に入ります。
+- implement の継続委任(`-Session`)では、opt-in はセッションに保存されません。使うラウンドごとに、オプションと環境変数を指定してください。
+- implement helper は、同じオプションを wrapper へ渡します。プロンプトには、許可したコマンドの一覧(dangerous なら「コマンドの実行が許可されている」)と、「commit・push・外部送信・依存追加・破壊的操作の禁止は変わらない」旨を追記します。併用したときは、許可したコマンドの一覧と、実行が承認なしで許可されていることの両方を書きます。ただし、これは agy への指示で、技術的な強制ではありません。許可したコマンドや dangerous モードを通じて、agy が指示に反する操作をすること(読み込んだ内容に仕込まれた指示に従う場合を含む)は止められません。オプションなしのプロンプトと settings は、従来と同一です。
+- SKILL.md で案内するのは `antigravity-implement` だけで、ユーザーがその依頼で明示的に指示したときに限ります。wrapper 自体は、ほかの用途や呼び出し元からも指定できます。`-DangerouslySkipPermissions` は agy の承認をすべて外すため、Default モードでもファイルの編集やほかのツールが承認なしで通る可能性があります(未測定)。その場合、「Default は実質的に読み取り専用」という前提は成り立ちません。
+
+**危険性**: `antigravity-implement` でコマンドを許可すると、agy が自分で書いたコードを、許可したコマンド(テストランナーなど)を通して実行し得ます。許可リストは閉じ込めにならず、実行されるコードの中身は制限できません。次の実測は、agy 1.5.22、Windows 11、`--sandbox` あり、dangerous モード、使い捨てのリポジトリ、一時設定のみの条件です(issue #34)。Linux / macOS、ほかの版は未測定です。
+
+| 確かめたこと | 結果 |
+|---|---|
+| `allow: []` のままでコマンドが実行されるか | 実行される(dangerous モードは `allow` を問わない) |
+| 一時設定の `deny` に書いたコマンド | 拒否される(dangerous モードでも `deny` が優先される) |
+| ワークスペース内への書き込み | 通る |
+| ワークスペース外(Desktop)への書き込み | 拒否される |
+| ワークスペース外の読み取り(Documents、`~/.ssh`、`~/.gemini`) | 拒否される |
+| ワークスペース外の読み取り(`~/.gitconfig`、Desktop の一覧) | 読める |
+| ネットワーク(http) | 通る |
+| ネットワーク(https) | 失敗する(証明書の検証エラー。意図した遮断かは不明) |
+
+- この環境では、Desktop への書き込みは拒否されました。ただし、試した書き込み先はそこだけです。OS の一時ディレクトリ(`%TEMP%` 等)へのコマンドからの書き込みは未測定です。agy のファイル操作の権限判定でも対象外とされているので、書き込めると考えてください。読み取りは一部しか閉じ込められず、ネットワークは閉じ込められません。
+- 組み合わせると、次のことが起こり得ます。
+  - ワークスペース内のファイル(`.env` などを含む)や、読み取れる外部のファイルを、http で外部へ送る。
+  - ワークスペース内の `.git/hooks` や `.git/config` を書き換える。これは `git diff` には出ず、呼び出し元が後で git を実行したときに、任意のコードが実行される原因になり得ます。implement helper は、これを検出して止まります(上記。対象外のファイルがある点に注意)。
+  - agy に引き継がれた環境変数(API キーなど)を読み取る(未測定)。wrapper は `ANTIGRAVITY_ALLOW_DANGEROUS` だけは agy に引き継ぎません(agy 配下から鍵付きで wrapper を呼び直せないようにするため)。
+- 未測定なのは、ps1 版が cmd.exe を経由して起動した場合と、ユーザー設定の `deny` との組み合わせです(試したのは一時設定の `deny` だけ)。
 
 ## 複数media
 
