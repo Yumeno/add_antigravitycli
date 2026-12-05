@@ -50,3 +50,4 @@ wrapper にはすでに `-WorkDir` / `--workdir` があるので、コードは�
 | 1 | agy(仕様) | Critical 2 / Major 4 / Minor 4 / Nit 2 | Critical: hooks などがあれば常に止まって許可を求める、秘密情報の事前確認と `search_web` の既定禁止。Major: 実測とドキュメント由来を書き分け未測定の tool も禁止に含める、手順 5 との矛盾と再試行の上限、前後比較を HEAD・ignored・差分ハッシュに広げ限界を明記、明示の指示の例と非該当例・ルートを渡すこと・一時ファイルをリポジトリ外に置くこと。Minor: README の参照方向、表の書き方、プロンプトの指示を 1 か所に、実ファイルで確かめること。Nit: 「確認した範囲では」。 |
 | 2 | agy(仕様) | Critical 0 / Major 4 / Minor 3 / Nit 2 | Major: opt-in を具体的なオプション名で書く、拒否の原因の例を実測に揃える、前後比較で検出できない範囲に未追跡ファイルなどを足す、秘密情報の確認を無視されたディレクトリの中まで広げる。Minor: 手順 5 からの参照を再実行に限る、失敗時も前後比較する、`AGENTS.md` の食い違いで止まる、カスタマイズはリポジトリ全体から探す、実測の書き方を揃える。Nit: 括弧を分ける、`--workdir` を併記。 |
 | 3 | agy(仕様) | Critical 0 / Major 0 / Minor 1 | Minor: 再実行の前に前後比較で変化がないことを確かめる、を追記。収束。 |
+| PR | agy(本体) | LGTM、Nit 2 | 確認対象に `.agents/rules/`・`rules.json`・`skills.json`・`plugins.json` を追加(agy のドキュメントで確認。指摘のうち `sidecars.json` はドキュメントに見当たらないので入れていない)。拒否の確かめ方を `error=` を含む `tool=` 行に広げた。 |
