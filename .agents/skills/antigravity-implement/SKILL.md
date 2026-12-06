@@ -90,7 +90,7 @@ Antigravity CLIは画像生成を内包しており、このスキルのフロ�
 
 ## 独立検収
 
-1. helperの成功申告を根拠に完了扱いしない。helperがagentの実行後に `.git/config`・`.git/config.worktree`・`.git/hooks` の変化を検出して止まったとき(`[ANTIGRAVITY_GIT_CONFIG_CHANGED]`、終了コード6)は、そこで止まる。記録の失敗(`[ANTIGRAVITY_GIT_GUARD_FAILED]`、終了コード7。agyは起動していない)のときは、原因を報告する。gitコマンド、テスト、`-CloseSession` などのセッション操作へ進まず、変化したファイルを読むだけにしてユーザーへ報告する(gitを実行した時点で、書き換えられた設定やhookのコードが実行され得るため)。以下はこの表示が無かったときの手順。
+1. helperの成功申告を根拠に完了扱いしない。helperがagentの実行後に `.git/config`・`.git/config.worktree`・hooks のディレクトリ(`.git/hooks` と `core.hooksPath` の指定先)などの変化を検出して止まったとき(`[ANTIGRAVITY_GIT_CONFIG_CHANGED]`、終了コード6。agentの実行後に記録や比較に失敗したときも同じ終了コード6)は、そこで止まる。gitコマンド、テスト、`-CloseSession` などのセッション操作へ進まず、表示されたファイル(あれば読むだけにする)や原因をユーザーへ報告する(gitを実行した時点で、書き換えられた設定やhookのコードが実行され得るため)。agentの実行前の記録の失敗(`[ANTIGRAVITY_GIT_GUARD_FAILED]`、終了コード7。agyは起動していない)のときも、そこで止まり、表示された原因をユーザーへ報告する。以下は、これらの停止(終了コード6・7)が無かったときの手順。
 2. 実行前snapshotと比較し、`git status --short`、`git diff --stat`、`git diff` を自分で確認する。
 3. 依頼外変更、秘密情報、生成物、依存追加、危険なコマンド、テスト弱体化、hooksなどの設定の変更(「ワークスペースのカスタマイズ」節)を検査する。
 4. 既存環境で受け入れ条件に対応するテストを実行する。既定ではagentは実行していない（`### Verification Plan` は提案にすぎない。opt-inでagentが実行した場合も、その報告を根拠にせず自分で実行する）。新しいテスト依存を勝手に追加しない。

@@ -462,7 +462,7 @@ exit `$LASTEXITCODE
         $savedPath=$env:PATH
         try {
             $marker=$Target; if($Opt.Marker){$marker=$Opt.Marker}
-            $env:FAKE_WRITE_FILE=Join-Path $GRepo $marker; $env:GIT_SHIM_TRIGGER=$env:FAKE_WRITE_FILE; $env:GIT_SHIM_PATTERN=$(if($Opt.Pattern){$Opt.Pattern}else{"fake change"})
+            $env:FAKE_WRITE_FILE=$(if([IO.Path]::IsPathRooted($marker)){$marker}else{Join-Path $GRepo $marker}); $env:GIT_SHIM_TRIGGER=$env:FAKE_WRITE_FILE; $env:GIT_SHIM_PATTERN=$(if($Opt.Pattern){$Opt.Pattern}else{"fake change"})
             if($Opt.Content){$env:FAKE_WRITE_CONTENT=$Opt.Content}
             if($Opt.Mkdir){$env:FAKE_MKDIR=Join-Path $GRepo $Opt.Mkdir}
             if($Opt.Rmdir){$env:FAKE_RMDIR=Join-Path $GRepo $Opt.Rmdir}
@@ -525,7 +525,8 @@ exit `$LASTEXITCODE
     $gr=New-GuardRepo; New-Item -ItemType Junction -Path (Join-Path $gr ".git\hooks\junc") -Target $gr|Out-Null
     $o=& powershell -NoProfile -ExecutionPolicy Bypass -File $Script -SpecFile $Spec -Repo $gr 2>&1
     if($LASTEXITCODE-ne 0-or($o|Out-String)-match'ANTIGRAVITY_GIT_'){throw "unchanged junction run failed: $LASTEXITCODE`n$($o|Out-String)"}
-    # --- the hooks directory itself: empty/created/deleted, and as a link (one entry, never looked into)
+    # --- the hooks directory itself: empty/created/deleted, and as a link (the link entry; what is behind it is
+    # recorded too since issue #43, see the core.hooksPath block below)
     function Clear-GuardHooks($R) { [IO.Directory]::Delete((Join-Path $R ".git\hooks"), $true) }
     function AssertPlainRun($R,[string]$What) {
         $o=& powershell -NoProfile -ExecutionPolicy Bypass -File $Script -SpecFile $Spec -Repo $R 2>&1
@@ -618,6 +619,82 @@ exit `$LASTEXITCODE
     AssertRecordFailure (GuardRun $gr $marker) "unparsable include target" 'cannotparse'
     $gr=New-GuardRepo; Add-GuardConfigLines $gr @('[includeIf "gitdir:/nowhere/"]'," path = %(prefix)/etc/x.cfg")
     AssertRecordFailure (GuardRun $gr $marker) "%(prefix) include" 'cannotresolve'
+    # --- core.hooksPath (issue #43): hooks outside .git/hooks are recorded too, from every parsed config file
+    # (no precedence evaluation); a link as a hooks directory is recorded as the link plus the tree behind it
+    function New-GuardHooksRepo {
+        $p=New-GuardRepo; $hd=Join-Path $p ".githooks"; New-Item -ItemType Directory -Path $hd|Out-Null
+        [IO.File]::WriteAllText((Join-Path $hd "pre-commit"),"#!/bin/sh`nexit 0`n")
+        & git -C $p add .githooks | Out-Null; & git -C $p commit -qm hooks | Out-Null; & git -C $p config core.hooksPath .githooks | Out-Null
+        return $p
+    }
+    $gr=New-GuardHooksRepo
+    AssertGuardStop (GuardRun $gr ".githooks\post-checkout") "hooksPath hook added" 'gitguard:added:.*\.githooks.post-checkout'
+    $gr=New-GuardHooksRepo
+    AssertGuardStop (GuardRun $gr ".githooks\pre-commit") "hooksPath hook modified" 'gitguard:modified:.*\.githooks.pre-commit'
+    $gr=New-GuardHooksRepo
+    AssertPlainRun $gr "untouched core.hooksPath"
+    # a hooks directory that does not exist yet is recorded as missing: creating it (and a hook in it) is a change
+    $gr=New-GuardRepo; & git -C $gr config core.hooksPath .nohooks
+    AssertPlainRun $gr "core.hooksPath to a missing directory"
+    AssertGuardStop (GuardRun $gr ".nohooks\post-checkout" @() @{Mkdir=".nohooks"}) "hooksPath dir created" 'gitguard:modified:.*\.nohooks'
+    # absolute value outside the repository (written with forward slashes, as git users do)
+    $absHooks=Join-Path $Root "abs_hooks"; New-Item -ItemType Directory -Path $absHooks -Force|Out-Null
+    [IO.File]::WriteAllText((Join-Path $absHooks "pre-commit"),"a`n")
+    $gr=New-GuardRepo; & git -C $gr config core.hooksPath ($absHooks -replace '\\','/')
+    AssertPlainRun $gr "absolute core.hooksPath"
+    AssertGuardStop (GuardRun $gr (Join-Path $absHooks "post-checkout") @() @{Marker=(Join-Path $absHooks "post-checkout")}) "absolute hooksPath hook added" 'gitguard:added:.*abs_hooks.post-checkout'
+    # ~/ is resolved against HOME
+    $homeDir=Join-Path $Root "home_dir"; New-Item -ItemType Directory -Path (Join-Path $homeDir "hk") -Force|Out-Null
+    [IO.File]::WriteAllText((Join-Path $homeDir "hk\pre-commit"),"a`n")
+    $gr=New-GuardRepo; & git -C $gr config core.hooksPath "~/hk"
+    $oldHome=$env:HOME; $env:HOME=$homeDir
+    try { $r=GuardRun $gr (Join-Path $homeDir "hk\pre-commit") @() @{Marker=(Join-Path $homeDir "hk\pre-commit")} } finally { if($null -eq $oldHome){Remove-Item Env:HOME -ErrorAction SilentlyContinue}else{$env:HOME=$oldHome} }
+    AssertGuardStop $r "~/ core.hooksPath hook modified" 'gitguard:modified:.*home_dir.hk.pre-commit'
+    # unresolvable values stop before agy is called (git itself accepts %(prefix)/, so preflight passes)
+    $gr=New-GuardRepo; & git -C $gr config core.hooksPath '%(prefix)/nonexistent-hooks'
+    AssertRecordFailure (GuardRun $gr $marker) "unresolvable core.hooksPath" 'cannotresolvecore\.hooksPath'
+    # includeIf with a false condition: git never loads the file, the guard follows it anyway
+    foreach($bad in @('%(prefix)/x','~someone/x','')){
+        $gr=New-GuardRepo; Add-GuardConfigLines $gr @('[includeIf "gitdir:/nowhere/"]'," path = bad.cfg"); Set-GuardGitFile $gr "bad.cfg" @("[core]"," hooksPath = $bad")
+        AssertRecordFailure (GuardRun $gr $marker) "bad core.hooksPath '$bad' in an include" 'cannotresolvecore\.hooksPath'
+    }
+    $gr=New-GuardRepo; Add-GuardConfigLines $gr @('[includeIf "gitdir:/nowhere/"]'," path = bad.cfg"); Set-GuardGitFile $gr "bad.cfg" @("[core]"," hooksPath")
+    AssertRecordFailure (GuardRun $gr $marker) "valueless core.hooksPath" 'cannotparse'
+    # only the plain [core] section counts
+    $gr=New-GuardRepo; Add-GuardConfigLines $gr @('[core "sub"]'," hooksPath = %(prefix)/x")
+    AssertPlainRun $gr "core.<sub>.hooksPath is ignored"
+    # a core.hooksPath inside an included file is found too
+    $gr=New-GuardRepo; $hd=Join-Path $gr ".githooks"; New-Item -ItemType Directory -Path $hd|Out-Null
+    [IO.File]::WriteAllText((Join-Path $hd "pre-commit"),"#!/bin/sh`nexit 0`n"); [IO.File]::WriteAllText((Join-Path $gr "inc.cfg"),"[core]`n`thooksPath = .githooks`n")
+    & git -C $gr add .githooks inc.cfg | Out-Null; & git -C $gr commit -qm hooks | Out-Null; & git -C $gr config --add include.path ../inc.cfg | Out-Null
+    AssertGuardStop (GuardRun $gr ".githooks\pre-commit") "hooksPath through an include" 'gitguard:modified:.*\.githooks.pre-commit'
+    # a hooks directory that is a link: a change behind the link is detected (junctions need no privilege)
+    function New-GuardRealHooksRepo {
+        $p=New-GuardRepo; $hd=Join-Path $p "realhooks"; New-Item -ItemType Directory -Path $hd|Out-Null
+        [IO.File]::WriteAllText((Join-Path $hd "pre-commit"),"exit 0`n")
+        & git -C $p add realhooks | Out-Null; & git -C $p commit -qm realhooks | Out-Null
+        return $p
+    }
+    $gr=New-GuardRealHooksRepo; Clear-GuardHooks $gr; New-Item -ItemType Junction -Path (Join-Path $gr ".git\hooks") -Target (Join-Path $gr "realhooks")|Out-Null
+    AssertPlainRun $gr "hooks junction with content"
+    AssertGuardStop (GuardRun $gr "realhooks\pre-commit") "change behind the .git/hooks junction" 'gitguard:modified:.*\.git.hooks.pre-commit'
+    $gr=New-GuardRealHooksRepo; Clear-GuardHooks $gr; New-Item -ItemType Junction -Path (Join-Path $gr ".git\hooks") -Target (Join-Path $gr "realhooks")|Out-Null
+    AssertGuardStop (GuardRun $gr "realhooks\post-checkout") "hook added behind the .git/hooks junction" 'gitguard:added:.*\.git.hooks.post-checkout'
+    $gr=New-GuardRealHooksRepo; New-Item -ItemType Junction -Path (Join-Path $gr ".git\hooklink") -Target (Join-Path $gr "realhooks")|Out-Null
+    & git -C $gr config core.hooksPath .git/hooklink
+    AssertPlainRun $gr "core.hooksPath junction with content"
+    AssertGuardStop (GuardRun $gr "realhooks\pre-commit") "change behind a core.hooksPath junction" 'gitguard:modified:.*\.git.hooklink.pre-commit'
+    if($canLink){
+        $gr=New-GuardRealHooksRepo; Clear-GuardHooks $gr; New-Item -ItemType SymbolicLink -Path (Join-Path $gr ".git\hooks") -Target (Join-Path $gr "realhooks")|Out-Null
+        AssertGuardStop (GuardRun $gr "realhooks\pre-commit") "change behind the .git/hooks symbolic link" 'gitguard:modified:.*\.git.hooks.pre-commit'
+    } else { Write-Host "SKIP hooks directory symbolic link content test: cannot create symbolic links here" }
+    # a single hook that is a link to a file: a change of the file behind it is detected
+    if($canFileLink){
+        $gr=New-GuardRealHooksRepo
+        if(-not (New-TestFileLink (Join-Path $gr ".git\hooks\pre-commit") (Join-Path $gr "realhooks\pre-commit"))){throw "could not create the hook link"}
+        AssertPlainRun $gr "hook link with content"
+        AssertGuardStop (GuardRun $gr "realhooks\pre-commit") "change behind a hook link" 'gitguard:modified:.*\.git.hooks.pre-commit'
+    } else { Write-Host "SKIP hook link content test: cannot create symbolic links here (mklink failed)" }
     # nothing changed: the normal path (exit 0, verification output) is unchanged
     $gr=New-GuardRepo
     $o=& powershell -NoProfile -ExecutionPolicy Bypass -File $Script -SpecFile $Spec -Repo $gr 2>&1
