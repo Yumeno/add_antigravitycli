@@ -21,12 +21,20 @@ function Remove-AllowTemp {
 # next git command run arbitrary code (core.fsmonitor, core.pager, diff.external, hooks ...). So the state of
 # these files is recorded before agy starts, and after agy exits it is compared by reading the files directly,
 # before any git command runs. This code never calls git.
-# Record format (one entry per path, identical in antigravity-implement.sh):
+# Record format (one entry per path; antigravity-implement.sh uses the same format except that its "file" entries
+# carry an extra executable-bit field: Windows has no exec bit and Git for Windows does not gate hooks on it,
+# so this script records the content hash only; snapshots are never exchanged between the two scripts):
 #   file <sha256 of the content>      a regular file (read through the entry itself)
+#   dir / missing                     a directory marker / a path that does not exist (so a later creation is a change)
 #   symlink <link target string>      a symbolic link or any other reparse point (junction ...): never followed,
 #                                     a link to a directory is one entry and is not descended into
 #   other                             a device or anything else that is not a regular file: only the kind, never opened
-# Directories are descended into (except links); a hooks directory that is itself a link is one entry.
+# Directories are descended into (except links). A link found in a hooks directory also gets a
+# "<path> (link content)" entry for what is behind it (file entry, dir or missing; never descended into).
+# A hooks directory that is itself a link is recorded as the
+# link entry plus, under "<path> (link content)", the tree behind it (its files are keyed below the link path).
+# Hooks are recorded for <common>/hooks and for EVERY core.hooksPath value found in any parsed config file
+# (precedence is not evaluated; relative values are relative to the working tree root).
 # Any failure to list, open, hash or resolve something throws; the callers stop without running git.
 function Get-GuardEntry([string]$Path) {
     $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
@@ -57,6 +65,15 @@ function Add-GuardTree([hashtable]$State, [string]$Dir) {
     foreach ($item in @(Get-ChildItem -LiteralPath $Dir -Force -ErrorAction Stop)) {
         if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or -not $item.PSIsContainer) {
             $State[$item.FullName] = Get-GuardEntry $item.FullName
+            if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                # a hook that is a link: git runs what is behind it, so that content is recorded too (a directory
+                # behind the link is not descended into: git cannot run it as a hook)
+                $through = $null
+                try { $through = Get-Item -LiteralPath $item.FullName -ErrorAction Stop } catch { }
+                if ($null -eq $through -or -not (Test-Path -LiteralPath $item.FullName)) { $State["$($item.FullName) (link content)"] = "missing" }
+                elseif ($through.PSIsContainer) { $State["$($item.FullName) (link content)"] = "dir" }
+                else { $State["$($item.FullName) (link content)"] = Get-GuardContentEntry $item.FullName }
+            }
         } else { Add-GuardTree $State $item.FullName }
     }
 }
@@ -68,14 +85,16 @@ function Add-GuardTree([hashtable]$State, [string]$Dir) {
 # the guard stops instead of guessing. Conditions of includeIf are never evaluated: every target is followed.
 function Test-GuardSpace([char]$C) { return ($C -eq ' ' -or $C -eq "`t" -or $C -eq "`n" -or $C -eq "`r") }
 function Get-GuardConfigIncludes([string]$T) {
-    $n = $T.Length; $i = 0; $isinc = $false
+    # returns @{ Inc = <values of include/includeIf "path">; Hooks = <values of core.hookspath> }
+    $n = $T.Length; $i = 0; $isinc = $false; $iscore = $false; $hassub = $false
     $result = New-Object Collections.Generic.List[string]
+    $hooks = New-Object Collections.Generic.List[string]
     while ($i -lt $n) {
         $c = $T[$i]
         if (Test-GuardSpace $c) { $i++; continue }
         if ($c -eq '#' -or $c -eq ';') { while ($i -lt $n -and $T[$i] -ne "`n") { $i++ }; continue }
         if ($c -eq '[') {
-            $i++; $sec = ""
+            $i++; $sec = ""; $hassub = $false
             while ($true) {
                 if ($i -ge $n) { throw "unterminated section header" }
                 $c = $T[$i]; $i++
@@ -101,12 +120,14 @@ function Get-GuardConfigIncludes([string]$T) {
                         }
                     }
                     if ($i -ge $n -or $T[$i] -ne ']') { throw "bad section header" }
-                    $i++; break
+                    $i++; $hassub = $true; break
                 }
                 if ($c -cmatch '^[a-zA-Z0-9.\-]$') { $sec += $c } else { throw "bad section header" }
             }
             $sec = $sec.ToLowerInvariant(); $first = $sec.Split('.')[0]
             $isinc = ($first -eq "include" -or $first -eq "includeif")
+            # core.hooksPath lives in the plain [core] section (no subsection)
+            $iscore = ($sec -eq "core" -and -not $hassub)
             continue
         }
         if ($c -cnotmatch '^[a-zA-Z]$') { throw "bad config line" }
@@ -116,6 +137,7 @@ function Get-GuardConfigIncludes([string]$T) {
         while ($i -lt $n -and ($T[$i] -eq ' ' -or $T[$i] -eq "`t")) { $i++ }
         if ($i -ge $n -or $T[$i] -eq "`n") {
             if ($isinc -and $name -eq "path") { throw "include path without a value" }
+            if ($iscore -and $name -eq "hookspath") { throw "core.hooksPath without a value" }
             continue
         }
         if ($T[$i] -ne '=') { throw "bad config line" }
@@ -145,8 +167,9 @@ function Get-GuardConfigIncludes([string]$T) {
             [void]$val.Append($c)
         }
         if ($isinc -and $name -eq "path") { $result.Add($val.ToString()) }
+        if ($iscore -and $name -eq "hookspath") { $hooks.Add($val.ToString()) }
     }
-    return ,@($result)
+    return @{ Inc = @($result); Hooks = @($hooks) }
 }
 function Resolve-GuardInclude([string]$Value, [string]$From) {
     if (-not $Value) { throw "empty include path" }
@@ -191,8 +214,9 @@ function Add-GuardConfig([hashtable]$State, [string]$File, [int]$Depth, [hashtab
     $bytes = [IO.File]::ReadAllBytes($File)
     $text = (New-Object Text.UTF8Encoding($false)).GetString($bytes).Replace("`r`n", "`n")
     if ($text.Length -gt 0 -and $text[0] -eq [char]0xFEFF) { $text = $text.Substring(1) }
-    try { $incs = Get-GuardConfigIncludes $text } catch { throw "cannot parse config file ${File}: $($_.Exception.Message)" }
-    foreach ($v in $incs) {
+    try { $parsed = Get-GuardConfigIncludes $text } catch { throw "cannot parse config file ${File}: $($_.Exception.Message)" }
+    foreach ($hv in $parsed.Hooks) { $Ctx.Hooks.Add([string]$hv) }
+    foreach ($v in $parsed.Inc) {
         try { $target = Resolve-GuardInclude $v $File } catch { throw "cannot resolve include path '$v' in ${File}: $($_.Exception.Message)" }
         $item = $null
         try { $item = Get-Item -LiteralPath $target -Force -ErrorAction Stop } catch [Management.Automation.ItemNotFoundException] { }
@@ -215,9 +239,44 @@ function Add-GuardConfig([hashtable]$State, [string]$File, [int]$Depth, [hashtab
     $Ctx.Stack.Remove($File)
     $Ctx.Done[$File] = $true
 }
+# core.hooksPath: ~/ = home, ~user/ and %(prefix)/ fail, an empty value fails (git does not treat it as "use the
+# default"), a relative path is relative to the working tree root
+function Resolve-GuardHooksPath([string]$Value, [string]$Root) {
+    if (-not $Value) { throw "empty core.hooksPath" }
+    if ($Value.StartsWith("~/")) {
+        $home_ = $env:HOME; if (-not $home_) { $home_ = $env:USERPROFILE }
+        if (-not $home_) { throw "no home directory for core.hooksPath $Value" }
+        return [IO.Path]::GetFullPath((Join-Path $home_ $Value.Substring(2)))
+    }
+    if ($Value.StartsWith("~")) { throw "unsupported core.hooksPath (~user): $Value" }
+    if ($Value.StartsWith("%(prefix)/")) { throw "unsupported core.hooksPath (%(prefix)): $Value" }
+    $p = $Value.Replace("/", "\")
+    if (-not [IO.Path]::IsPathRooted($p)) { $p = Join-Path $Root $p }
+    return [IO.Path]::GetFullPath($p)
+}
+# Records a hooks directory (default or core.hooksPath). A link (junction, symlink) is recorded as the link entry
+# plus, under "<path> (link content)", the tree behind it (its files are keyed below the link path).
+function Add-GuardHooksDir([hashtable]$State, [string]$Dir) {
+    if (-not (Test-GuardExists $Dir)) { $State[$Dir] = "missing"; return }   # a later creation shows up as a change
+    $item = Get-Item -LiteralPath $Dir -Force -ErrorAction Stop
+    if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+        $State[$Dir] = Get-GuardEntry $Dir
+        if ([IO.Directory]::Exists($Dir)) {
+            $State["$Dir (link content)"] = "dir"
+            Add-GuardTree $State $Dir
+        } elseif ([IO.File]::Exists($Dir)) {
+            $State["$Dir (link content)"] = Get-GuardContentEntry $Dir
+        } else { $State["$Dir (link content)"] = "missing" }
+    } elseif ($item.PSIsContainer) {
+        $State[$Dir] = "dir"   # the existence of a real hooks directory is recorded too
+        Add-GuardTree $State $Dir
+    } else {
+        $State[$Dir] = Get-GuardEntry $Dir   # exists but is neither a directory nor a link: one entry
+    }
+}
 function Get-GitGuardState([string]$Root) {
     $state = @{}
-    $guardCtx = @{ Stack = @{}; Done = @{} }
+    $guardCtx = @{ Stack = @{}; Done = @{}; Hooks = (New-Object Collections.Generic.List[string]) }
     $dotGit = Join-Path $Root ".git"
     $gitDir = $dotGit
     $di = Get-Item -LiteralPath $dotGit -Force -ErrorAction Stop
@@ -247,15 +306,11 @@ function Get-GitGuardState([string]$Root) {
         }
     }
     $hooks = Join-Path $common "hooks"
-    if (Test-GuardExists $hooks) {
-        $hi = Get-Item -LiteralPath $hooks -Force -ErrorAction Stop
-        if (($hi.Attributes -band [IO.FileAttributes]::ReparsePoint) -or -not $hi.PSIsContainer) {
-            # hooks itself is a link (or not a directory): one entry, nothing inside is looked at
-            $state[$hooks] = Get-GuardEntry $hooks
-        } else {
-            $state[$hooks] = "dir"   # the existence of a real hooks directory is recorded too
-            Add-GuardTree $state $hooks
-        }
+    if (Test-GuardExists $hooks) { Add-GuardHooksDir $state $hooks }
+    # every core.hooksPath value found in a parsed config file (no precedence evaluation)
+    foreach ($hv in $guardCtx.Hooks) {
+        try { $hp = Resolve-GuardHooksPath $hv $Root } catch { throw "cannot resolve core.hooksPath '$hv': $($_.Exception.Message)" }
+        Add-GuardHooksDir $state $hp
     }
     return $state
 }

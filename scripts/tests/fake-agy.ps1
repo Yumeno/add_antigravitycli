@@ -12,6 +12,7 @@ if ($env:FAKE_SETTINGS_COPY) {
         if ($Arguments[$i] -eq "--settings" -and (Test-Path -LiteralPath $Arguments[$i + 1])) { Copy-Item -LiteralPath $Arguments[$i + 1] -Destination $env:FAKE_SETTINGS_COPY -Force }
     }
 }
+if ($env:FAKE_MKDIR) { New-Item -ItemType Directory -Path $env:FAKE_MKDIR -Force | Out-Null }   # before the write, so a file can be created inside it
 if ($env:FAKE_WRITE_FILE) { $wc = $env:FAKE_WRITE_CONTENT; if (-not $wc) { $wc = "fake change" }; [IO.File]::WriteAllText($env:FAKE_WRITE_FILE, $wc, (New-Object Text.UTF8Encoding($false))) }
 if ($env:FAKE_LINK) {
     # FAKE_LINK="<link path>|<target>", FAKE_LINK_TYPE=SymbolicLink|Junction: (re)creates a link (never descends into it)
@@ -21,7 +22,6 @@ if ($env:FAKE_LINK) {
     $linkType = $env:FAKE_LINK_TYPE; if (-not $linkType) { $linkType = "SymbolicLink" }
     New-Item -ItemType $linkType -Path $linkParts[0] -Target $linkParts[1] | Out-Null
 }
-if ($env:FAKE_MKDIR) { New-Item -ItemType Directory -Path $env:FAKE_MKDIR -Force | Out-Null }
 if ($env:FAKE_RMDIR) { [IO.Directory]::Delete($env:FAKE_RMDIR, $true) }
 if ($env:FAKE_STDERR) { [Console]::Error.WriteLine($env:FAKE_STDERR) }
 

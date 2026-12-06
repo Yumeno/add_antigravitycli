@@ -472,11 +472,14 @@ EOF
     # symlink the fake agy creates: "<path relative to the repo>|<target>"), GUARD_PATH_PREFIX (extra PATH dir)
     local marker="${GUARD_MARKER:-$target}" link=''
     [[ -z "${GUARD_LINK:-}" ]] || link="$ROOT/${GUARD_LINK%%|*}|${GUARD_LINK#*|}"
-    local genv=(FAKE_AGY_WRITE_FILE="$ROOT/$marker" GIT_SHIM_TRIGGER="$ROOT/$marker" GIT_SHIM_PATTERN="${GUARD_PATTERN:-fake change}" PATH="${GUARD_PATH_PREFIX:+$GUARD_PATH_PREFIX:}$gshim:$SHIM:$PATH")
+    local mpath="$ROOT/$marker"; [[ "$marker" != /* ]] || mpath="$marker"      # an absolute marker (outside the repository) is used as is
+    local genv=(FAKE_AGY_WRITE_FILE="$mpath" GIT_SHIM_TRIGGER="$mpath" GIT_SHIM_PATTERN="${GUARD_PATTERN:-fake change}" PATH="${GUARD_PATH_PREFIX:+$GUARD_PATH_PREFIX:}$gshim:$SHIM:$PATH")
+    [[ -z "${GUARD_HOME:-}" ]] || genv+=(HOME="$GUARD_HOME")
     [[ -z "${GUARD_CONTENT:-}" ]] || genv+=(FAKE_AGY_WRITE_CONTENT="$GUARD_CONTENT")
     [[ -z "$link" ]] || genv+=(FAKE_AGY_LINK="$link")
     [[ -z "${GUARD_MKDIR:-}" ]] || genv+=(FAKE_AGY_MKDIR="$ROOT/$GUARD_MKDIR")
     [[ -z "${GUARD_RMDIR:-}" ]] || genv+=(FAKE_AGY_RMDIR="$ROOT/$GUARD_RMDIR")
+    [[ -z "${GUARD_CHMODX:-}" ]] || genv+=(FAKE_AGY_CHMODX="$ROOT/$GUARD_CHMODX")
     env "${genv[@]}" bash "$IMPLEMENT" --spec-file "$SPEC" --repo "$ROOT" --timeout 5 "$@" >"$SHIM/impl_out" 2>"$SHIM/impl_err"
     IMPL_CODE=$?
     set -e
@@ -618,7 +621,9 @@ case_guard_hooks_link_to_dir() {
     guard_can_link || { echo "SKIP: this host cannot create native symbolic links" >&2; return 0; }
     new_repo; mkdir -p "$SHIM/hooks_real_a" "$SHIM/hooks_real_b"; printf 'x\n' >"$SHIM/hooks_real_a/pre-commit"
     rm -rf "$ROOT/.git/hooks"; guard_mk_link "$ROOT/.git/hooks" "$SHIM/hooks_real_a"
-    guard_plain_run_ok || return 1                                  # a legitimate layout: success, one entry only
+    guard_plain_run_ok || return 1                                  # a legitimate layout: success
+    # retargeting the link is still reported (the link entry itself changed); what is behind the link is recorded
+    # too since issue #43 (see case_guard_hooks_dir_symlink_content)
     GUARD_MARKER=.git/guard_marker GUARD_LINK=".git/hooks|$SHIM/hooks_real_b" guard_run .git/guard_marker
     guard_expect_stop 'modified:' && grep -qF '/.git/hooks' "$SHIM/impl_err"
 }
@@ -682,6 +687,143 @@ case_guard_include_unsupported_prefix() {
     new_repo; guard_cfg '[includeIf "gitdir:/nowhere/"]' ' path = %(prefix)/etc/x.cfg'
     guard_run .git/guard_marker
     guard_expect_record_failure 'cannot resolve'
+}
+# --- hooks outside .git/hooks (core.hooksPath), links, executable bit (issue #43) ---
+guard_setup_hookspath() {
+    new_repo
+    mkdir "$ROOT/.githooks"
+    printf '#!/bin/sh\nexit 0\n' >"$ROOT/.githooks/pre-commit"
+    git -C "$ROOT" add .githooks 2>/dev/null; git -C "$ROOT" commit -qm hooks
+    git -C "$ROOT" config core.hooksPath .githooks
+}
+case_guard_hookspath_added() {
+    guard_setup_hookspath
+    guard_run .githooks/post-checkout && guard_expect_stop 'added:' && grep -qF '/.githooks/post-checkout' "$SHIM/impl_err"
+}
+case_guard_hookspath_modified() {
+    guard_setup_hookspath
+    guard_run .githooks/pre-commit && guard_expect_stop 'modified:' && grep -qF '/.githooks/pre-commit' "$SHIM/impl_err"
+}
+case_guard_hookspath_unchanged() {
+    guard_setup_hookspath
+    guard_plain_run_ok
+}
+case_guard_hookspath_missing_then_created() {
+    new_repo; git -C "$ROOT" config core.hooksPath .nohooks
+    guard_plain_run_ok || return 1                                  # a missing hooks directory is fine by itself
+    # agy creates the directory and a hook in it: the directory was recorded as "missing", so it is a change
+    GUARD_MKDIR=.nohooks guard_run .nohooks/post-checkout
+    guard_expect_stop 'modified:' && grep -qF '/.nohooks' "$SHIM/impl_err" && grep -qF 'post-checkout' "$SHIM/impl_err"
+}
+case_guard_hookspath_unresolvable() {
+    # (~user/ makes git itself fail in preflight, so %(prefix)/ is used: git accepts it, the guard does not)
+    new_repo; git -C "$ROOT" config core.hooksPath '%(prefix)/nonexistent-hooks'
+    guard_run .git/guard_marker
+    guard_expect_record_failure 'cannot resolve core.hooksPath'
+}
+case_guard_hookspath_bad_values_in_include() {
+    # includeIf with a false condition: git itself never loads the file, the guard follows it anyway.
+    # Every value the guard cannot resolve, and a valueless key, stops the run before agy is called.
+    local v
+    for v in '%(prefix)/x' '~someone/x' ''; do
+        new_repo; guard_cfg '[includeIf "gitdir:/nowhere/"]' ' path = bad.cfg'
+        guard_file bad.cfg '[core]' " hooksPath = $v"
+        guard_run .git/guard_marker
+        guard_expect_record_failure 'cannot resolve core.hooksPath' || { echo "not rejected: '$v'" >&2; return 1; }
+    done
+    new_repo; guard_cfg '[includeIf "gitdir:/nowhere/"]' ' path = bad.cfg'
+    guard_file bad.cfg '[core]' ' hooksPath'
+    guard_run .git/guard_marker
+    guard_expect_record_failure 'cannot parse'
+}
+case_guard_hookspath_subsection_ignored() {
+    # only the plain [core] section counts: core.<sub>.hookspath is not core.hooksPath
+    new_repo; guard_cfg '[core "sub"]' ' hooksPath = %(prefix)/x'
+    guard_plain_run_ok
+}
+case_guard_hookspath_in_include() {
+    # a core.hooksPath inside an included file is found too
+    new_repo; mkdir "$ROOT/.githooks"; printf '#!/bin/sh\nexit 0\n' >"$ROOT/.githooks/pre-commit"
+    printf '[core]\n\thooksPath = .githooks\n' >"$ROOT/inc.cfg"
+    git -C "$ROOT" add .githooks inc.cfg 2>/dev/null; git -C "$ROOT" commit -qm hooks
+    git -C "$ROOT" config --add include.path ../inc.cfg
+    guard_run .githooks/pre-commit && guard_expect_stop 'modified:' && grep -qF '/.githooks/pre-commit' "$SHIM/impl_err"
+}
+case_guard_hookspath_absolute() {
+    # an absolute value outside the repository is guarded too (guard_run takes an absolute marker path as is)
+    new_repo; rm -rf "$SHIM/abs_hooks"; mkdir "$SHIM/abs_hooks"; printf 'a\n' >"$SHIM/abs_hooks/pre-commit"
+    git -C "$ROOT" config core.hooksPath "$SHIM/abs_hooks"
+    guard_plain_run_ok || return 1
+    guard_run "$SHIM/abs_hooks/post-checkout"
+    guard_expect_stop 'added:' && grep -qF '/abs_hooks/post-checkout' "$SHIM/impl_err"
+}
+case_guard_hookspath_drive_form_is_relative() {
+    # outside Windows, git treats "C:/hk" as a relative name: the guard must record <root>/C:/hk, not ./C:/hk
+    case "${OSTYPE:-}" in msys*|cygwin*) echo "SKIP: drive-letter paths are absolute on this host (guard_hookspath_drive_form_is_relative)" >&2; return 0 ;; esac
+    new_repo; git -C "$ROOT" config core.hooksPath 'C:/hk'
+    guard_plain_run_ok || return 1
+    GUARD_MKDIR='C:/hk' guard_run 'C:/hk/post-checkout'
+    guard_expect_stop 'modified:' && grep -qF "$ROOT/C:/hk" "$SHIM/impl_err"
+}
+case_guard_hookspath_home() {
+    # ~/ is resolved against HOME
+    new_repo; rm -rf "$SHIM/home_dir"; mkdir -p "$SHIM/home_dir/hk"; printf 'a\n' >"$SHIM/home_dir/hk/pre-commit"
+    git -C "$ROOT" config core.hooksPath '~/hk'
+    GUARD_HOME="$SHIM/home_dir" guard_run "$SHIM/home_dir/hk/pre-commit"
+    guard_expect_stop 'modified:' && grep -qF '/home_dir/hk/pre-commit' "$SHIM/impl_err"
+}
+case_guard_hook_exec_bit() {
+    guard_setup_hookspath
+    # does chmod change the -x test on this file system? (not everywhere: skip when it does not)
+    local probe="$ROOT/.githooks/xprobe" before=0 after=0             # same directory as the hook under test
+    printf 'exit 0\n' >"$probe"; chmod -x "$probe"; [[ -x "$probe" ]] && before=1
+    chmod +x "$probe"; [[ -x "$probe" ]] && after=1; rm -f "$probe"
+    if [[ $before -ne 0 || $after -ne 1 ]]; then echo "SKIP: chmod does not change the executable test on this file system (guard_hook_exec_bit)" >&2; return 0; fi
+    printf 'exit 0\n' >"$ROOT/.githooks/pre-commit"
+    git -C "$ROOT" add .githooks 2>/dev/null; git -C "$ROOT" commit -qm hooks2
+    git -C "$ROOT" config core.fileMode false                          # keep the working tree clean whatever the mode
+    chmod -x "$ROOT/.githooks/pre-commit"
+    GUARD_MARKER=.git/guard_marker GUARD_CHMODX=.githooks/pre-commit guard_run .git/guard_marker
+    # the content is identical: only the executable bit differs
+    guard_expect_stop 'modified:' && grep -qF '/.githooks/pre-commit' "$SHIM/impl_err"
+}
+case_guard_hooks_dir_symlink_content() {
+    guard_can_link || { echo "SKIP: this host cannot create native symbolic links (guard_hooks_dir_symlink_content)" >&2; return 0; }
+    new_repo; mkdir "$ROOT/realhooks"; printf 'exit 0\n' >"$ROOT/realhooks/pre-commit"
+    git -C "$ROOT" add realhooks 2>/dev/null; git -C "$ROOT" commit -qm realhooks
+    rm -rf "$ROOT/.git/hooks"; guard_mk_link "$ROOT/.git/hooks" "$ROOT/realhooks"
+    guard_plain_run_ok || return 1
+    # a change made behind the link is reported, keyed below the link path
+    guard_run realhooks/pre-commit
+    guard_expect_stop 'modified:' && grep -qF '/.git/hooks/pre-commit' "$SHIM/impl_err"
+}
+case_guard_hooks_dir_symlink_added() {
+    guard_can_link || { echo "SKIP: this host cannot create native symbolic links (guard_hooks_dir_symlink_added)" >&2; return 0; }
+    new_repo; mkdir "$ROOT/realhooks"; printf 'exit 0\n' >"$ROOT/realhooks/pre-commit"
+    git -C "$ROOT" add realhooks 2>/dev/null; git -C "$ROOT" commit -qm realhooks
+    rm -rf "$ROOT/.git/hooks"; guard_mk_link "$ROOT/.git/hooks" "$ROOT/realhooks"
+    guard_run realhooks/post-checkout
+    guard_expect_stop 'added:' && grep -qF '/.git/hooks/post-checkout' "$SHIM/impl_err"
+}
+case_guard_hook_symlink_content() {
+    # a single hook that is a link to a file: a change of the file behind it is detected
+    guard_can_link || { echo "SKIP: this host cannot create native symbolic links (guard_hook_symlink_content)" >&2; return 0; }
+    new_repo; mkdir "$ROOT/realhooks"; printf 'exit 0\n' >"$ROOT/realhooks/pre-commit"
+    git -C "$ROOT" add realhooks 2>/dev/null; git -C "$ROOT" commit -qm realhooks
+    guard_mk_link "$ROOT/.git/hooks/pre-commit" "$ROOT/realhooks/pre-commit"
+    guard_plain_run_ok || return 1
+    guard_run realhooks/pre-commit
+    guard_expect_stop 'modified:' && grep -qF '/.git/hooks/pre-commit (link content)' "$SHIM/impl_err"
+}
+case_guard_hookspath_symlink_content() {
+    guard_can_link || { echo "SKIP: this host cannot create native symbolic links (guard_hookspath_symlink_content)" >&2; return 0; }
+    new_repo; mkdir "$ROOT/realhooks"; printf 'exit 0\n' >"$ROOT/realhooks/pre-commit"
+    git -C "$ROOT" add realhooks 2>/dev/null; git -C "$ROOT" commit -qm realhooks
+    guard_mk_link "$ROOT/.git/hooklink" "$ROOT/realhooks"
+    git -C "$ROOT" config core.hooksPath .git/hooklink
+    guard_plain_run_ok || return 1
+    guard_run realhooks/pre-commit
+    guard_expect_stop 'modified:' && grep -qF '/.git/hooklink/pre-commit' "$SHIM/impl_err"
 }
 case_allow_dangerous_twice_rejected() {
     new_repo
@@ -767,6 +909,22 @@ testcase guard_include_nested_changed case_guard_include_nested_changed
 testcase guard_include_cycle case_guard_include_cycle
 testcase guard_include_unparsable case_guard_include_unparsable
 testcase guard_include_unsupported_prefix case_guard_include_unsupported_prefix
+testcase guard_hookspath_added case_guard_hookspath_added
+testcase guard_hookspath_modified case_guard_hookspath_modified
+testcase guard_hookspath_unchanged case_guard_hookspath_unchanged
+testcase guard_hookspath_missing_then_created case_guard_hookspath_missing_then_created
+testcase guard_hookspath_unresolvable case_guard_hookspath_unresolvable
+testcase guard_hookspath_bad_values_in_include case_guard_hookspath_bad_values_in_include
+testcase guard_hookspath_subsection_ignored case_guard_hookspath_subsection_ignored
+testcase guard_hookspath_in_include case_guard_hookspath_in_include
+testcase guard_hookspath_absolute case_guard_hookspath_absolute
+testcase guard_hookspath_drive_form_is_relative case_guard_hookspath_drive_form_is_relative
+testcase guard_hookspath_home case_guard_hookspath_home
+testcase guard_hook_exec_bit case_guard_hook_exec_bit
+testcase guard_hooks_dir_symlink_content case_guard_hooks_dir_symlink_content
+testcase guard_hooks_dir_symlink_added case_guard_hooks_dir_symlink_added
+testcase guard_hook_symlink_content case_guard_hook_symlink_content
+testcase guard_hookspath_symlink_content case_guard_hookspath_symlink_content
 testcase allow_dangerous_twice_rejected case_allow_dangerous_twice_rejected
 testcase allow_and_dangerous_together case_allow_and_dangerous_together
 printf 'Passed: %d / %d\n' "$passed" "$total"

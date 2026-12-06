@@ -12,15 +12,16 @@ if [[ -n "${FAKE_AGY_SETTINGS_COPY:-}" ]]; then
         prev="$arg"
     done
 fi
+[[ -z "${FAKE_AGY_MKDIR:-}" ]] || mkdir -p -- "$FAKE_AGY_MKDIR"     # before the write, so a file can be created inside it
 if [[ -n "${FAKE_AGY_WRITE_FILE:-}" ]]; then
     printf '%s\n' "${FAKE_AGY_WRITE_CONTENT:-fake change}" >"$FAKE_AGY_WRITE_FILE"
 fi
+[[ -z "${FAKE_AGY_CHMODX:-}" ]] || chmod +x -- "$FAKE_AGY_CHMODX"   # adds the executable bit only (content unchanged)
 if [[ -n "${FAKE_AGY_LINK:-}" ]]; then
     # FAKE_AGY_LINK="<link path>|<target>": (re)creates a native symbolic link (MSYS: needs winsymlinks:nativestrict)
     rm -rf -- "${FAKE_AGY_LINK%%|*}"
     MSYS=winsymlinks:nativestrict ln -s -- "${FAKE_AGY_LINK#*|}" "${FAKE_AGY_LINK%%|*}"
 fi
-[[ -z "${FAKE_AGY_MKDIR:-}" ]] || mkdir -p -- "$FAKE_AGY_MKDIR"
 [[ -z "${FAKE_AGY_RMDIR:-}" ]] || rm -rf -- "$FAKE_AGY_RMDIR"
 [[ -z "${FAKE_AGY_SLEEP:-}" ]] || sleep "$FAKE_AGY_SLEEP"
 [[ -z "${FAKE_AGY_STDERR:-}" ]] || printf '%s\n' "$FAKE_AGY_STDERR" >&2
