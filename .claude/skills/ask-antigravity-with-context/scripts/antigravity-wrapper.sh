@@ -959,7 +959,10 @@ cat_no_bom() {
 json_get_str() {
     local key="$1" input out
     input="$(cat)"
-    input="${input#$'\xEF\xBB\xBF'}"   # strip a UTF-8 BOM (pure bash: no GNU sed extension)
+    # Strip a UTF-8 BOM (pure bash: no GNU sed extension). Test the prefix first: when there is no BOM,
+    # "${input#BOM}" alone tries every prefix length, which takes time quadratic in the input size
+    # (about 10 s for 400 KB; issue #41).
+    if [[ "$input" == $'\xEF\xBB\xBF'* ]]; then input="${input#$'\xEF\xBB\xBF'}"; fi
     [[ -n "$input" ]] || return 0
     case "${JSON_TOOL:-}" in
         python3|python)
