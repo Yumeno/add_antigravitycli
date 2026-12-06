@@ -216,7 +216,8 @@ guard_add_config() {
     if ! text="$(cat -- "$f" && printf x)"; then GUARD_ERR="cannot read config file $f"; return 1; fi
     text="${text%x}"
     text="${text//$'\r\n'/$'\n'}"
-    text="${text#$'\xef\xbb\xbf'}"
+    # Test the prefix first: without a BOM, "${text#BOM}" alone takes time quadratic in the size (issue #41).
+    if [[ "$text" == $'\xef\xbb\xbf'* ]]; then text="${text#$'\xef\xbb\xbf'}"; fi
     if ! guard_parse_config "$text"; then GUARD_ERR="cannot parse config file $f"; return 1; fi
     incs=("${GUARD_INC[@]+"${GUARD_INC[@]}"}")
     for v in "${incs[@]+"${incs[@]}"}"; do
