@@ -1,5 +1,25 @@
 #!/usr/bin/env bash
 # clean repository だけを対象に agy へ実装を委任し、終了後にGit不変条件を検収する。
+#
+# Sessions (continued delegation): --session <path> keeps the snapshot of round 1 next to the session file
+# (<path>.snapshot) and lets a later round start on a dirty tree as long as every dirty path was touched by an
+# earlier round of the same session (--adopt-changes adds the paths outside the session; --close-session removes
+# the session). Session file (one "key=value" per line, "owned" repeated; version stays 1):
+#   version=1, repo=<base64 root>, snapshot=<base64 path of the sidecar>,
+#   snapshot_sha256=<64 lower-case hex of the sidecar, written in round 1 and kept by every later round>,
+#   round=<last finished round>, owned=<base64 repo-relative path> (zero or more)
+# Checks added for sessions and for plain runs:
+#   - before agy starts, the snapshot used for the check (and in a session the session file) is fingerprinted in
+#     memory; after the git guard passes and before "antigravity-verify check" it is fingerprinted again. A changed
+#     snapshot: no check ([ANTIGRAVITY_VERIFY_ERROR]), exit 1, or exit 4 in a session (the session is not
+#     updated). A changed session file: the check runs, the file is not written over, exit 4.
+#   - a continuation refuses to run (exit 1, agy is not started) when the sidecar is not a regular file or its
+#     sha256 differs from snapshot_sha256; --close-session validates the session like a continuation and deletes the
+#     sidecar and the session file only when the sidecar matches (a missing sidecar is reported on stderr).
+#   - the session file is replaced through a temporary file next to it and read back; the lock file is removed
+#     only when it still holds exactly what this run wrote.
+# Exit codes are unchanged: 1 preflight/error, 3 antigravity-verify violation, 4 session update failure,
+# 6 git control files changed during the run, 7 git guard could not record before the run.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 WRAPPER="$SCRIPT_DIR/antigravity-wrapper.sh"
@@ -480,54 +500,63 @@ if [[ -n "$SESSION" ]]; then
     LOCK_PATH="$SESSION_PATH.lock"
 fi
 
+LOCK_CONTENT=''
 acquire_lock() {
     # Exclusive create: noclobber makes a plain redirect fail if the file
     # already exists, so this can never race past a concurrent run's lock.
-    # Scoped to this function only (on/off) so it never affects other writes.
-    set -o noclobber
-    local ok=0
-    printf 'pid=%s time=%s\n' "$$" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >"$LOCK_PATH" 2>/dev/null && ok=1
-    set +o noclobber
-    if [[ "$ok" -eq 1 ]]; then
+    # The lock counts as held from the moment it exists, and the exact text this run wrote is kept in memory:
+    # release_lock removes the file only when it still holds exactly that text.
+    LOCK_CONTENT="$(printf 'pid=%s time=%s token=%s' "$$" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$$.$RANDOM$RANDOM$RANDOM.$(date +%s)")"
+    if ( set -o noclobber; : >"$LOCK_PATH" ) 2>/dev/null; then
         LOCK_HELD=1
+        if ! printf '%s\n' "$LOCK_CONTENT" >"$LOCK_PATH" 2>/dev/null; then
+            # the content could not be written: the empty lock this run just created is removed again
+            LOCK_HELD=0
+            rm -f -- "$LOCK_PATH" 2>/dev/null || true
+            die "Unable to write the session lock: $LOCK_PATH"
+        fi
         return 0
     fi
     local info=''
-    [[ -f "$LOCK_PATH" ]] && info="$(cat "$LOCK_PATH" 2>/dev/null || true)"
+    [[ -f "$LOCK_PATH" ]] && info="$(cat "$LOCK_PATH" 2>/dev/null | tr -d '\r\n' || true)"
     die "Session is locked by another run (lock: $LOCK_PATH, $info). Remove the lock file manually if that run is no longer active."
 }
 release_lock() {
     allow_cleanup
     [[ "$LOCK_HELD" -eq 1 ]] || return 0
-    rm -f "$LOCK_PATH"
     LOCK_HELD=0
+    # only a lock whose whole content is exactly what this run wrote is removed; anything else is left in place
+    local cur=''
+    if [[ -f "$LOCK_PATH" && ! -L "$LOCK_PATH" ]]; then cur="$(cat -- "$LOCK_PATH" 2>/dev/null; printf x)"; fi
+    if [[ -n "$LOCK_CONTENT" && "$cur" == "${LOCK_CONTENT}"$'\n'"x" ]]; then
+        rm -f -- "$LOCK_PATH" 2>/dev/null || printf 'ANTIGRAVITY: warning: failed to remove the session lock: %s\n' "$LOCK_PATH" >&2
+    else
+        printf 'ANTIGRAVITY: warning: the session lock was changed during the run and is left in place: %s\n' "$LOCK_PATH" >&2
+    fi
+    return 0
 }
 
-if [[ "$CLOSE_SESSION" -eq 1 ]]; then
-    acquire_lock
-    trap release_lock EXIT HUP INT TERM
-    [[ -f "$SESSION_PATH" ]] || die "Session file not found: $SESSION"
-    rm -f "$SESSION_PATH" "$SNAP_SIDECAR"
-    printf '[ANTIGRAVITY_SESSION] closed path=%s\n' "$SESSION_PATH"
-    exit 0
-fi
-
 if [[ -n "$SESSION_PATH" ]]; then
-    acquire_lock
     trap release_lock EXIT HUP INT TERM
+    acquire_lock
 fi
 
 # Dirty set as repo-relative NUL-separated paths, loaded into a bash array.
 # Rename entries carry two NUL fields (old path, new path); both are kept.
-# Fails closed: on any git error the caller must treat the tree as unknown-dirty.
+# Fails closed: on any git error the tree must be treated as unknown-dirty. This function never dies: it returns 1
+# with the reason in DIRTY_ERR, so that the code that runs after agy can report the failure as a session update
+# failure (exit 4) instead of leaving with exit 1. Callers before agy turn the return value into a die.
+DIRTY_ERR=''
 dirty_paths() {
     local -n _out="$1"
     _out=()
+    DIRTY_ERR=''
     local raw_file entry status path
-    raw_file="$(mktemp "${TMPDIR:-/tmp}/antigravity_status.XXXXXX")"
-    if ! git -C "$ROOT" -c core.excludesFile= status --porcelain=v1 --untracked-files=all -z >"$raw_file" 2>/dev/null; then
+    raw_file="$(mktemp "${TMPDIR:-/tmp}/antigravity_status.XXXXXX")" || { DIRTY_ERR='Unable to create a temporary file for the Git status.'; return 1; }
+    if ! git -C "$ROOT" -c core.excludesFile= status --porcelain=v1 --untracked-files=all --ignore-submodules=none -z >"$raw_file" 2>/dev/null; then
         rm -f "$raw_file"
-        die 'Could not read Git status.'
+        DIRTY_ERR='Could not read Git status.'
+        return 1
     fi
     while IFS= read -r -d '' entry; do
         [[ ${#entry} -ge 3 ]] || continue
@@ -540,6 +569,7 @@ dirty_paths() {
         fi
     done <"$raw_file"
     rm -f "$raw_file"
+    return 0
 }
 
 # Deduplicate an array of NUL-safe strings, output via nameref (sorted, unique).
@@ -577,7 +607,7 @@ read_session_owned() {
     _out=()
     local enc dec
     while IFS= read -r enc; do
-        [[ -n "$enc" ]] || continue
+        [[ -n "$enc" ]] || die 'Session file is invalid: empty owned entry.'
         dec="$(b64d "$enc")" || die 'Session file is invalid: unreadable owned entry.'
         _out+=("$dec")
     done < <(awk -F= '$1=="owned"{print substr($0, length($1)+2)}' "$_sfile")
@@ -596,7 +626,7 @@ validate_session_schema() {
         esac
         key="${line%%=*}"
         case "$key" in
-            version|repo|snapshot|round|owned) ;;
+            version|repo|snapshot|snapshot_sha256|round|owned) ;;
             *) die "Session file is invalid: unknown field $key" ;;
         esac
     done <"$sfile"
@@ -615,22 +645,61 @@ validate_owned_path() {
     done
 }
 
+sha256_hex() {
+    # sha256_hex FILE: prints the lower-case hex sha256 of the content (read through links); fails on any problem
+    local h
+    if command -v sha256sum >/dev/null 2>&1; then h="$(sha256sum -- "$1")" || return 1
+    else h="$(shasum -a 256 -- "$1")" || return 1; fi
+    h="${h#\\}"; h="${h%% *}"
+    [[ "$h" =~ ^[0-9a-f]{64}$ ]] || return 1
+    printf '%s' "$h"
+}
+
+fp_of() {
+    # fp_of PATH: a fingerprint (kind and content hash) that is only ever kept in memory, so that a change made
+    # to the snapshot or to the session file while agy ran can be noticed afterwards (reads files only, no git)
+    local f="$1" t
+    if [[ -L "$f" ]]; then t="$(readlink -- "$f")" || return 1; printf 'link %s' "$t"; return 0; fi
+    if [[ -f "$f" ]]; then guard_sha "$f"; return; fi
+    if [[ -e "$f" ]]; then printf 'other'; return 0; fi
+    printf 'missing'
+}
+
 session_write() {
-    # $1=session path $2=snapshot path $3=round $4-... owned entries (array elements)
-    local sfile="$1" path="$2" round="$3"
-    shift 3
-    umask 077
-    {
-        printf 'version=1\n'
-        printf 'repo=%s\n' "$(b64e "$ROOT")"
-        printf 'snapshot=%s\n' "$(b64e "$path")"
-        printf 'round=%s\n' "$round"
-        local p
-        for p in "$@"; do
-            [[ -n "$p" ]] || continue
-            printf 'owned=%s\n' "$(b64e "$p")"
-        done
-    } >"$sfile"
+    # session_write DEST SNAPSHOT SNAPSHOT_SHA256 ROUND [OWNED...]
+    # Writes a temporary file next to DEST (created by mktemp, so it is always a file this call made; mode 600) and
+    # renames it over DEST, so a failure never leaves a half-written session file and never removes an existing one.
+    # DEST must be absent or a regular file (never a directory or a link): mv would move the file INTO a directory.
+    # After the rename DEST is read back and must hold exactly what was written. Returns 1 on any failure; only the
+    # temporary file this call created is ever removed.
+    local dest="$1" snap="$2" sha="$3" round="$4" tmp enc p content got
+    shift 4
+    [[ "$sha" =~ ^[0-9a-f]{64}$ ]] || return 1
+    content="version=1"$'\n'
+    enc="$(b64e "$ROOT")"; [[ -n "$enc" ]] || return 1
+    content+="repo=$enc"$'\n'
+    enc="$(b64e "$snap")"; [[ -n "$enc" ]] || return 1
+    content+="snapshot=$enc"$'\n'"snapshot_sha256=$sha"$'\n'"round=$round"$'\n'
+    for p in "$@"; do
+        [[ -n "$p" ]] || continue
+        enc="$(b64e "$p")"; [[ -n "$enc" ]] || return 1
+        content+="owned=$enc"$'\n'
+    done
+    tmp="$( umask 077; mktemp "$dest.tmp.XXXXXX" 2>/dev/null )" || return 1
+    [[ -n "$tmp" && -f "$tmp" ]] || return 1
+    if ! printf '%s' "$content" >"$tmp" 2>/dev/null; then rm -f -- "$tmp" 2>/dev/null; return 1; fi
+    if [[ -e "$dest" || -L "$dest" ]]; then
+        if [[ -L "$dest" || ! -f "$dest" ]]; then rm -f -- "$tmp" 2>/dev/null; return 1; fi
+    fi
+    if ! mv -f -- "$tmp" "$dest" 2>/dev/null; then rm -f -- "$tmp" 2>/dev/null; return 1; fi
+    if [[ -L "$dest" || ! -f "$dest" ]]; then
+        # something replaced DEST between the check and the rename: take back what this call may have moved into it
+        if [[ -d "$dest" ]]; then rm -f -- "$dest/$(basename -- "$tmp")" 2>/dev/null; fi
+        return 1
+    fi
+    got="$(cat -- "$dest" 2>/dev/null; printf x)" || return 1
+    [[ "$got" == "${content}x" ]] || return 1
+    return 0
 }
 
 # Create a file exclusively (fails if it already exists), so a pre-existing
@@ -643,35 +712,78 @@ IS_CONTINUATION=0
 OWNED=()
 ROUND=1
 SNAP=''
+SNAP_SHA=''
 
-if [[ -n "$SESSION_PATH" && -f "$SESSION_PATH" ]]; then
-    IS_CONTINUATION=1
-    # --- strict session integrity validation ---
+load_session_file() {
+    # load_session_file REQUIRE_SIDECAR: strict validation of the session file (it must be exactly what this
+    # script writes). Sets SNAP, SNAP_SHA, ROUND (the number of the round about to run) and OWNED. Dies on any problem.
+    # REQUIRE_SIDECAR=1 (continuation): the sidecar snapshot must exist, be a regular file (not a link) and match
+    # the checksum recorded in the session file. REQUIRE_SIDECAR=0 (--close-session): the sidecar is not examined here.
+    local require_sidecar="$1" field cnt p got
     validate_session_schema "$SESSION_PATH"
     for field in version repo snapshot round; do
         cnt="$(count_session_field "$SESSION_PATH" "$field")"
         [[ "$cnt" -eq 1 ]] || die "Session file is invalid: duplicated or missing '$field' field."
     done
-    SVERSION="$(read_session_field "$SESSION_PATH" version)"
-    [[ "$SVERSION" == 1 ]] || die 'Session file is invalid: unsupported version.'
-    SREPO="$(b64d "$(read_session_field "$SESSION_PATH" repo)")" || die 'Session file is invalid: unreadable repo field.'
-    [[ "$SREPO" == "$ROOT" ]] || die "Session belongs to a different repository: $SREPO"
+    cnt="$(count_session_field "$SESSION_PATH" snapshot_sha256)"
+    [[ "$cnt" -ne 0 ]] || die "Session file is invalid: it has no snapshot_sha256 field (it was created by an older version of this script). Remove the session file and its .snapshot file by hand and start the session again: $SESSION_PATH"
+    [[ "$cnt" -eq 1 ]] || die "Session file is invalid: duplicated or missing 'snapshot_sha256' field."
+    local sversion srepo
+    sversion="$(read_session_field "$SESSION_PATH" version)"
+    [[ "$sversion" == 1 ]] || die 'Session file is invalid: unsupported version.'
+    srepo="$(b64d "$(read_session_field "$SESSION_PATH" repo)")" || die 'Session file is invalid: unreadable repo field.'
+    [[ "$srepo" == "$ROOT" ]] || die "Session belongs to a different repository: $srepo"
     SNAP="$(b64d "$(read_session_field "$SESSION_PATH" snapshot)")" || die 'Session file is invalid: unreadable snapshot field.'
     [[ "$SNAP" == "$SNAP_SIDECAR" ]] || die "Session file is invalid: unexpected snapshot path: $SNAP"
-    [[ -f "$SNAP" ]] || die "Session snapshot not found: $SNAP"
-    SROUND="$(read_session_field "$SESSION_PATH" round)"
-    [[ "$SROUND" =~ ^[0-9]+$ && "$SROUND" -ge 1 ]] || die "Session file is invalid: round is not a positive integer: $SROUND"
-    ROUND=$((SROUND + 1))
+    SNAP_SHA="$(read_session_field "$SESSION_PATH" snapshot_sha256)"
+    [[ "$SNAP_SHA" =~ ^[0-9a-f]{64}$ ]] || die 'Session file is invalid: snapshot_sha256 is not a sha256 value.'
+    local sround
+    sround="$(read_session_field "$SESSION_PATH" round)"
+    [[ "$sround" =~ ^[0-9]+$ && "$sround" -ge 1 ]] || die "Session file is invalid: round is not a positive integer: $sround"
+    ROUND=$((sround + 1))
     read_session_owned OWNED "$SESSION_PATH"
     for p in "${OWNED[@]}"; do validate_owned_path "$p"; done
-    # Verify the sidecar snapshot's own repo field matches before trusting it.
-    SNAP_REPO_LINE="$(grep -m1 '^repo=' "$SNAP" 2>/dev/null || true)"
-    if [[ -n "$SNAP_REPO_LINE" ]]; then
-        SNAP_REPO="$(b64d "${SNAP_REPO_LINE#repo=}")" || die 'Session snapshot is invalid: unreadable repo field.'
-        [[ "$SNAP_REPO" == "$ROOT" ]] || die "Session snapshot belongs to a different repository: $SNAP_REPO"
+    if [[ "$require_sidecar" -eq 1 ]]; then
+        # the sidecar is identified by its content, not only by its name
+        [[ -e "$SNAP" || -L "$SNAP" ]] || die "Session snapshot not found: $SNAP"
+        [[ -f "$SNAP" && ! -L "$SNAP" ]] || die "Session snapshot is not a regular file: $SNAP"
+        got="$(sha256_hex "$SNAP")" || die "Unable to read the session snapshot: $SNAP"
+        [[ "$got" == "$SNAP_SHA" ]] || die "Session snapshot does not match the checksum recorded in the session file (it was replaced or modified): $SNAP . The session cannot be continued (--close-session refuses it too); inspect the files and remove them by hand."
+        # Verify the sidecar snapshot's own repo field matches before trusting it.
+        local snap_repo_line snap_repo
+        snap_repo_line="$(grep -m1 '^repo=' "$SNAP" 2>/dev/null || true)"
+        if [[ -n "$snap_repo_line" ]]; then
+            snap_repo="$(b64d "${snap_repo_line#repo=}")" || die 'Session snapshot is invalid: unreadable repo field.'
+            [[ "$snap_repo" == "$ROOT" ]] || die "Session snapshot belongs to a different repository: $snap_repo"
+        fi
     fi
+}
 
-    dirty_paths CURRENT_DIRTY
+if [[ "$CLOSE_SESSION" -eq 1 ]]; then
+    [[ -f "$SESSION_PATH" ]] || die "Session file not found: $SESSION"
+    # only a valid session of this repository is removed (nothing is deleted when the file is something else)
+    load_session_file 0
+    if [[ -e "$SNAP_SIDECAR" || -L "$SNAP_SIDECAR" ]]; then
+        [[ -f "$SNAP_SIDECAR" && ! -L "$SNAP_SIDECAR" ]] || die "Session snapshot is not a regular file, nothing was removed (inspect the files and remove them by hand): $SNAP_SIDECAR"
+        # only the file this session recorded is deleted: any other content is left in place and nothing is removed
+        CLOSE_SHA="$(sha256_hex "$SNAP_SIDECAR")" || die "Unable to read the session snapshot, nothing was removed (inspect the files and remove them by hand): $SNAP_SIDECAR"
+        [[ "$CLOSE_SHA" == "$SNAP_SHA" ]] || die "Session snapshot does not match the checksum recorded in the session file, nothing was removed (inspect the files and remove them by hand): $SNAP_SIDECAR"
+        # the snapshot goes first and the session file last, so a failed close can be repeated with the same command
+        rm -f -- "$SNAP_SIDECAR" || die "Unable to remove the session snapshot: $SNAP_SIDECAR"
+    else
+        printf 'ANTIGRAVITY: the session snapshot was already missing: %s\n' "$SNAP_SIDECAR" >&2
+    fi
+    rm -f -- "$SESSION_PATH" || die "Unable to remove the session file: $SESSION_PATH"
+    printf '[ANTIGRAVITY_SESSION] closed path=%s\n' "$SESSION_PATH"
+    exit 0
+fi
+
+if [[ -n "$SESSION_PATH" && -f "$SESSION_PATH" ]]; then
+    IS_CONTINUATION=1
+    # --- strict session integrity validation ---
+    load_session_file 1
+
+    dirty_paths CURRENT_DIRTY || die "${DIRTY_ERR:-Could not read Git status.}"
     declare -A OWNED_SET=()
     for p in "${OWNED[@]}"; do OWNED_SET["$p"]=1; done
     OUTSIDE=()
@@ -693,7 +805,7 @@ else
     if [[ "$ADOPT_CHANGES" -eq 1 ]]; then
         die '--adopt-changes is only valid when continuing a session.'
     fi
-    STATUS="$(git -C "$ROOT" -c core.excludesFile= status --porcelain=v1 --untracked-files=all)"
+    STATUS="$(git -C "$ROOT" -c core.excludesFile= status --porcelain=v1 --untracked-files=all --ignore-submodules=none)"
     [[ -z "$STATUS" ]] || die 'Working tree must be clean before delegation.'
     if [[ -n "$SESSION_PATH" ]]; then
         SNAP="$SNAP_SIDECAR"
@@ -707,7 +819,13 @@ else
     "$VERIFY" snapshot --repo "$ROOT" --out "$SNAP" >/dev/null
     if [[ -n "$SESSION_PATH" ]]; then
         create_exclusive "$SESSION_PATH"
-        session_write "$SESSION_PATH" "$SNAP" 1
+        # the checksum of the snapshot is recorded once, in round 1, and written again by every later round: the next
+        # round refuses to run when the sidecar no longer matches it
+        if ! SNAP_SHA="$(sha256_hex "$SNAP")" || ! session_write "$SESSION_PATH" "$SNAP" "$SNAP_SHA" 1; then
+            # both files were created by this run a moment ago: take them back so no half-made session is left
+            rm -f -- "$SESSION_PATH" "$SNAP"
+            die "Could not write the session file: $SESSION_PATH"
+        fi
     fi
 fi
 
@@ -766,6 +884,13 @@ if ! guard_collect GUARD_BEFORE; then
     printf '[ANTIGRAVITY_GIT_GUARD_FAILED] The state of the files that control Git execution could not be recorded, so agy was not started and no further git command was run. %s\n' "$GUARD_ERR"
     exit 7
 fi
+# Fingerprints (kind and content hash), kept only in memory, of what the verification and the session depend on and
+# agy could reach: the snapshot used for the check (a plain run's temporary snapshot too) and, in a session, the
+# session file. A location outside the repository is not a protection by itself (agy's sandbox may allow it), so a
+# change made during the run is detected afterwards, before the check.
+FP_SNAP_BEFORE="$(fp_of "$SNAP")" || die "Unable to fingerprint the snapshot: $SNAP"
+FP_SESS_BEFORE=''
+if [[ -n "$SESSION_PATH" ]]; then FP_SESS_BEFORE="$(fp_of "$SESSION_PATH")" || die "Unable to fingerprint the session file: $SESSION_PATH"; fi
 run_code=0
 "$WRAPPER" "${ARGS[@]}" || run_code=$?
 if guard_collect GUARD_AFTER; then GUARD_CHANGES="$(guard_compare GUARD_BEFORE GUARD_AFTER)"
@@ -775,29 +900,57 @@ if [[ -n "$GUARD_CHANGES" ]]; then
     printf '[ANTIGRAVITY_GIT_CONFIG_CHANGED] Files that control Git execution changed during the run, so no git command was run (no verification, no session update; the working tree was left as is). Changed: %s\n' "$(printf '%s' "$GUARD_CHANGES" | tr '\n' ';' | sed 's/;/; /g; s/; $//')"
     exit 6
 fi
+
+# Did agy touch the snapshot or the session file? (reads files only, no git command)
+SNAP_CHANGED=0
+SESS_CHANGED=0
+FP_SNAP_AFTER="$(fp_of "$SNAP" 2>/dev/null)" || FP_SNAP_AFTER='unreadable'
+[[ "$FP_SNAP_AFTER" == "$FP_SNAP_BEFORE" ]] || SNAP_CHANGED=1
+if [[ -n "$SESSION_PATH" ]]; then
+    FP_SESS_AFTER="$(fp_of "$SESSION_PATH" 2>/dev/null)" || FP_SESS_AFTER='unreadable'
+    [[ "$FP_SESS_AFTER" == "$FP_SESS_BEFORE" ]] || SESS_CHANGED=1
+fi
+
 check_code=0
-"$VERIFY" check --repo "$ROOT" --snapshot "$SNAP" || check_code=$?
+if [[ "$SNAP_CHANGED" -eq 1 ]]; then
+    # the snapshot is the reference of the check: a changed one is not trusted, so nothing is compared with it
+    printf '[ANTIGRAVITY_VERIFY_ERROR] The snapshot changed during the run; verification was not performed.\n' >&2
+    check_code=1
+else
+    "$VERIFY" check --repo "$ROOT" --snapshot "$SNAP" || check_code=$?
+fi
 
 # Failure ordering precedence (most severe first):
 #   1. session write failure -> exit 4, reporting the wrapper/verify codes too
 #   2. verify (check) failure -> its own exit code
 #   3. wrapper failure -> its own exit code
 #   4. success -> exit 0
+# A session is not updated when the snapshot or the session file changed during the run: the snapshot is the
+# reference of every later round, so a session on a changed snapshot must not go on, and a session file that agy
+# wrote is not written over.
 session_write_failed=0
+SESSION_FAIL_REASON='the session file could not be written'
 if [[ -n "$SESSION_PATH" ]]; then
-    dirty_paths FINAL_DIRTY
-    NEW_OWNED_RAW=("${OWNED[@]}" "${FINAL_DIRTY[@]}")
-    dedup_sorted NEW_OWNED_RAW NEW_OWNED
-    if session_write "$SESSION_PATH" "$SNAP" "$ROUND" "${NEW_OWNED[@]}"; then
-        printf '[ANTIGRAVITY_SESSION] round=%s owned=%s path=%s\n' "$ROUND" "${#NEW_OWNED[@]}" "$SESSION_PATH"
-        printf 'ANTIGRAVITY: owned=%s\n' "$(display_join "${NEW_OWNED[@]}")" >&2
+    if [[ "$SNAP_CHANGED" -eq 1 ]]; then
+        session_write_failed=1; SESSION_FAIL_REASON='the snapshot changed during the run'
+    elif [[ "$SESS_CHANGED" -eq 1 ]]; then
+        session_write_failed=1; SESSION_FAIL_REASON='the session file changed during the run'
+    elif dirty_paths FINAL_DIRTY; then
+        NEW_OWNED_RAW=("${OWNED[@]}" "${FINAL_DIRTY[@]}")
+        dedup_sorted NEW_OWNED_RAW NEW_OWNED
+        if session_write "$SESSION_PATH" "$SNAP" "$SNAP_SHA" "$ROUND" "${NEW_OWNED[@]}"; then
+            printf '[ANTIGRAVITY_SESSION] round=%s owned=%s path=%s\n' "$ROUND" "${#NEW_OWNED[@]}" "$SESSION_PATH"
+            printf 'ANTIGRAVITY: owned=%s\n' "$(display_join "${NEW_OWNED[@]}")" >&2
+        else
+            session_write_failed=1
+        fi
     else
-        session_write_failed=1
+        session_write_failed=1; SESSION_FAIL_REASON="${DIRTY_ERR:-could not read the Git status}"
     fi
 fi
 
 if [[ "$session_write_failed" -eq 1 ]]; then
-    printf '%s Could not update session file %s (wrapper_exit=%s verify_exit=%s)\n' "$ERROR" "$SESSION_PATH" "$run_code" "$check_code" >&2
+    printf '%s Could not update session file %s (wrapper_exit=%s verify_exit=%s): %s\n' "$ERROR" "$SESSION_PATH" "$run_code" "$check_code" "$SESSION_FAIL_REASON" >&2
     exit 4
 fi
 [[ "$check_code" -eq 0 ]] || exit "$check_code"

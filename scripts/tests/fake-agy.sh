@@ -16,6 +16,12 @@ fi
 if [[ -n "${FAKE_AGY_WRITE_FILE:-}" ]]; then
     printf '%s\n' "${FAKE_AGY_WRITE_CONTENT:-fake change}" >"$FAKE_AGY_WRITE_FILE"
 fi
+[[ -z "${FAKE_AGY_APPEND_FILE:-}" ]] || printf '%s\n' "${FAKE_AGY_APPEND_TEXT:-extra}" >>"$FAKE_AGY_APPEND_FILE"   # appends one line (the file must exist)
+if [[ -n "${FAKE_AGY_CLOBBER_GLOB:-}" ]]; then
+    # FAKE_AGY_CLOBBER_GLOB: a glob (no spaces); every regular file it matches is overwritten (used for a temporary file whose name is random)
+    for clobber_f in $FAKE_AGY_CLOBBER_GLOB; do [[ ! -f "$clobber_f" ]] || printf 'x\n' >"$clobber_f"; done
+fi
+[[ -z "${FAKE_AGY_DIRREP:-}" ]] || { rm -rf -- "$FAKE_AGY_DIRREP"; mkdir -- "$FAKE_AGY_DIRREP"; }   # replaces a file (or anything) by an empty directory
 [[ -z "${FAKE_AGY_CHMODX:-}" ]] || chmod +x -- "$FAKE_AGY_CHMODX"   # adds the executable bit only (content unchanged)
 if [[ -n "${FAKE_AGY_LINK:-}" ]]; then
     # FAKE_AGY_LINK="<link path>|<target>": (re)creates a native symbolic link (MSYS: needs winsymlinks:nativestrict)

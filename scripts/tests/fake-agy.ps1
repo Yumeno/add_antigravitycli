@@ -14,6 +14,12 @@ if ($env:FAKE_SETTINGS_COPY) {
 }
 if ($env:FAKE_MKDIR) { New-Item -ItemType Directory -Path $env:FAKE_MKDIR -Force | Out-Null }   # before the write, so a file can be created inside it
 if ($env:FAKE_WRITE_FILE) { $wc = $env:FAKE_WRITE_CONTENT; if (-not $wc) { $wc = "fake change" }; [IO.File]::WriteAllText($env:FAKE_WRITE_FILE, $wc, (New-Object Text.UTF8Encoding($false))) }
+if ($env:FAKE_APPEND_FILE) { $at = $env:FAKE_APPEND_TEXT; if (-not $at) { $at = "extra" }; [IO.File]::AppendAllText($env:FAKE_APPEND_FILE, ($at + "`n"), (New-Object Text.UTF8Encoding($false))) }   # appends one line (the file must exist)
+if ($env:FAKE_CLOBBER_DIR) {
+    # FAKE_CLOBBER_DIR + FAKE_CLOBBER_FILTER: every file of the directory matching the filter is overwritten (used for a temporary file whose name is random)
+    foreach ($cf in @(Get-ChildItem -LiteralPath $env:FAKE_CLOBBER_DIR -Filter $env:FAKE_CLOBBER_FILTER -File -Force -ErrorAction SilentlyContinue)) { [IO.File]::WriteAllText($cf.FullName, "x`n", (New-Object Text.UTF8Encoding($false))) }
+}
+if ($env:FAKE_DIRREP) { Remove-Item -LiteralPath $env:FAKE_DIRREP -Recurse -Force -ErrorAction SilentlyContinue; New-Item -ItemType Directory -Path $env:FAKE_DIRREP -Force | Out-Null }   # replaces a file (or anything) by an empty directory
 if ($env:FAKE_LINK) {
     # FAKE_LINK="<link path>|<target>", FAKE_LINK_TYPE=SymbolicLink|Junction: (re)creates a link (never descends into it)
     $linkParts = $env:FAKE_LINK.Split([char]'|', 2)
