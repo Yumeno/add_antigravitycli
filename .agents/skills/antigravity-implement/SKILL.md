@@ -72,6 +72,11 @@ wrapperはAntigravity CLIのboolean `--sandbox` を常に有効化する。sandb
 5. 終了時に `-Session <path> -CloseSession` / `--session <path> --close-session` でセッションとsnapshotを削除する。
    - helperは実行中 `<session>.lock` を排他作成し、同じセッションの並行実行を拒否する。前回の実行が異常終了してlockが残った場合は、そのプロセスが動いていないことを確認してから手動で削除する（helperは自動では消さない）。
    - セッションファイルは改竄検査（version、repo、snapshotがsidecarであること、round、ownedの形式）に通らなければ拒否される。手で編集しない。
+   - helperは、agentの実行の前後で、検収に使うsnapshot(`-Session` なしの実行も含む)とセッションファイルが変わっていないかを確かめる。`[ANTIGRAVITY_VERIFY_ERROR] The snapshot changed during the run; verification was not performed.` が出たとき(終了コード1、セッションありなら4)は、helperの検収は行われていない。そこで止まり、ユーザーへ報告する。
+   - 終了コード4(`Could not update session file ... : <理由>`)のときは、セッションは更新されていない。同じ `-Session` で続けず、`-CloseSession` も行わず、表示された理由をユーザーへ報告する。
+   - 継続のとき、helperはsnapshot(`<session>.snapshot`)が1回目に記録したsha256と一致するかを確かめ、違えばagyを起動せずに終了コード1で止まる。`-CloseSession` も同じ検証を行い、snapshotが一致しないとき(通常ファイルでないときも)は、何も消さずに終了コード1で止まる。どちらの場合も、ファイルを自分で消さず、ユーザーへ報告する。
+   - `snapshot_sha256` の無いセッションファイル(以前の版で作ったもの)は、継続も `-CloseSession` もできない。エラーの案内どおり、ユーザーに確認してからセッションファイルと `<session>.snapshot` を手で消し、セッションを作り直す。
+   - 終了時に `<session>.lock` の内容が変わっていた場合、helperはlockを消さずに警告を出す。このlockは自分で消さず、警告と残ったlockのパスをユーザーへ報告する。
 6. `-Session` を渡さない単発実行は従来どおり（毎回clean tree、snapshotは一時ファイル）。
 
 `[ANTIGRAVITY_DENIED_ACTIONS]` 行が出た場合は、agentが承認の要るtoolを使おうとして自動拒否されたことを示す。仕様書に禁止事項が伝わっているか確認する。
@@ -90,7 +95,7 @@ Antigravity CLIは画像生成を内包しており、このスキルのフロ�
 
 ## 独立検収
 
-1. helperの成功申告を根拠に完了扱いしない。helperがagentの実行後に `.git/config`・`.git/config.worktree`・hooks のディレクトリ(`.git/hooks` と `core.hooksPath` の指定先)などの変化を検出して止まったとき(`[ANTIGRAVITY_GIT_CONFIG_CHANGED]`、終了コード6。agentの実行後に記録や比較に失敗したときも同じ終了コード6)は、そこで止まる。gitコマンド、テスト、`-CloseSession` などのセッション操作へ進まず、表示されたファイル(あれば読むだけにする)や原因をユーザーへ報告する(gitを実行した時点で、書き換えられた設定やhookのコードが実行され得るため)。agentの実行前の記録の失敗(`[ANTIGRAVITY_GIT_GUARD_FAILED]`、終了コード7。agyは起動していない)のときも、そこで止まり、表示された原因をユーザーへ報告する。以下は、これらの停止(終了コード6・7)が無かったときの手順。
+1. helperの成功申告を根拠に完了扱いしない。helperがagentの実行後に `.git/config`・`.git/config.worktree`・hooks のディレクトリ(`.git/hooks` と `core.hooksPath` の指定先)などの変化を検出して止まったとき(`[ANTIGRAVITY_GIT_CONFIG_CHANGED]`、終了コード6。agentの実行後に記録や比較に失敗したときも同じ終了コード6)は、そこで止まる。gitコマンド、テスト、`-CloseSession` などのセッション操作へ進まず、表示されたファイル(あれば読むだけにする)や原因をユーザーへ報告する(gitを実行した時点で、書き換えられた設定やhookのコードが実行され得るため)。agentの実行前の記録の失敗(`[ANTIGRAVITY_GIT_GUARD_FAILED]`、終了コード7。agyは起動していない)のときも、そこで止まり、表示された原因をユーザーへ報告する。`[ANTIGRAVITY_VERIFY_ERROR] The snapshot changed during the run; verification was not performed.` が出たとき(終了コード1、`-Session` ありなら4。`-Session` なしの実行でも起こる)は、helperの検収が行われていない。このときも、そこで止まり、ユーザーへ報告する。以下は、これらの停止が無かったときの手順。
 2. 実行前snapshotと比較し、`git status --short`、`git diff --stat`、`git diff` を自分で確認する。
 3. 依頼外変更、秘密情報、生成物、依存追加、危険なコマンド、テスト弱体化、hooksなどの設定の変更(「ワークスペースのカスタマイズ」節)を検査する。
 4. 既存環境で受け入れ条件に対応するテストを実行する。既定ではagentは実行していない（`### Verification Plan` は提案にすぎない。opt-inでagentが実行した場合も、その報告を根拠にせず自分で実行する）。新しいテスト依存を勝手に追加しない。

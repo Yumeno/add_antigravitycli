@@ -842,6 +842,374 @@ case_allow_and_dangerous_together() {
     grep -qF 'allow_commands=1 dangerous=1' "$SHIM/impl_out" &&
         grep -qxF -- '- git status' "$SHIM/stdin" && grep -qF 'シェルコマンドの実行が承認なしで許可されている' "$SHIM/stdin"
 }
+# --- issue #46: session hardening -------------------------------------------------------------------------------
+# Checks around the run (snapshot / session file fingerprints), the snapshot checksum between rounds, --close-session,
+# the lock, session_write, the status options and the failures after agy ran. Every case uses its own TMPDIR ($TDIR) so
+# that leftover temporary files are visible. Skips print "SKIP: ..." and count as passed (as the guard cases do).
+TDIR="$SHIM/s46tmp"
+s_new() { new_repo; rm -rf "$SESSION" "$SESSION.snapshot" "$SESSION.lock" "$SESSION".tmp.* "$TDIR"; mkdir -p "$TDIR"; rm -f "$SHIM/argv"; }
+s_run() {
+    # s_run [helper args...]: one run of the helper with the shim agy; environment overrides can be put in front of the call
+    set +e
+    TMPDIR="$TDIR" PATH="${S_PATH_PREFIX:+$S_PATH_PREFIX:}$SHIM:$PATH" bash "$IMPLEMENT" --spec-file "$SPEC" --repo "${S_REPO:-$ROOT}" --timeout 5 "$@" >"$SHIM/s_out" 2>"$SHIM/s_err"
+    S_CODE=$?
+    set -e
+    S_OUT="$(cat "$SHIM/s_out")"; S_ERR="$(cat "$SHIM/s_err")"
+}
+s_close() {
+    set +e
+    TMPDIR="$TDIR" PATH="$SHIM:$PATH" bash "$IMPLEMENT" --repo "${S_REPO:-$ROOT}" --session "$SESSION" --close-session >"$SHIM/s_out" 2>"$SHIM/s_err"
+    S_CODE=$?
+    set -e
+    S_OUT="$(cat "$SHIM/s_out")"; S_ERR="$(cat "$SHIM/s_err")"
+}
+s_fail() { printf '  exit=%s\n  out=%s\n  err=%s\n' "$S_CODE" "$S_OUT" "$S_ERR" >&2; return 1; }
+s_agy_ran() { [[ -e "$SHIM/argv" ]]; }
+s_no_lock() { [[ ! -e "$SESSION.lock" ]]; }
+# (the wrapper leaves its own empty antigravity_out.* file in TMPDIR; only the snapshot of the helper is checked here)
+s_tmp_clean() { [[ -z "$(find "$TDIR" -name 'antigravity_implement_snapshot.*' -print -quit)" ]]; }
+s_sha_of() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1; else shasum -a 256 "$1" | cut -d' ' -f1; fi; }
+s_can_link() {
+    local t="$SHIM/s_lnk_probe"; rm -rf "$t"
+    MSYS=winsymlinks:nativestrict ln -s "$SHIM" "$t" 2>/dev/null && [[ -L "$t" ]]
+    local r=$?; rm -rf "$t"; return $r
+}
+
+# 1. the check before the verification: snapshot and session file are fingerprinted in memory
+case_s46_plain_default_checks() {
+    # no --session: a normal run is unchanged (verification output, exit 0, no temporary file left behind)
+    s_new
+    FAKE_AGY_WRITE_FILE="$ROOT/new.txt" s_run
+    [[ $S_CODE -eq 0 && -f "$ROOT/new.txt" && "$S_OUT" == *'--- git status --short ---'* ]] || { s_fail; return 1; }
+    [[ "$S_OUT$S_ERR" != *'The snapshot changed'* && "$S_OUT" != *'[ANTIGRAVITY_SESSION]'* ]] || { s_fail; return 1; }
+    s_tmp_clean
+}
+case_s46_plain_snapshot_changed() {
+    # agy rewrites the temporary snapshot of a plain run: it is not trusted, the check is not run, exit 1
+    s_new
+    FAKE_AGY_CLOBBER_GLOB="$TDIR/antigravity_implement_snapshot.*" s_run
+    [[ $S_CODE -eq 1 ]] || { s_fail; return 1; }
+    [[ "$S_ERR" == *'[ANTIGRAVITY_VERIFY_ERROR] The snapshot changed during the run; verification was not performed.'* ]] || { s_fail; return 1; }
+    [[ "$S_OUT" != *'--- git status --short ---'* && "$S_OUT" != *'[ANTIGRAVITY_VERIFY_ALLOWED]'* ]] || { s_fail; return 1; }
+    s_tmp_clean
+}
+case_s46_snapshot_changed_new_session() {
+    s_new
+    FAKE_AGY_WRITE_FILE="$SESSION.snapshot" s_run --session "$SESSION"
+    [[ $S_CODE -eq 4 ]] || { s_fail; return 1; }
+    [[ "$S_ERR" == *'[ANTIGRAVITY_VERIFY_ERROR] The snapshot changed during the run'* && "$S_ERR" == *'Could not update session file'* && "$S_ERR" == *'the snapshot changed during the run'* ]] || { s_fail; return 1; }
+    [[ "$S_OUT" != *'--- git status --short ---'* && "$S_OUT" != *'[ANTIGRAVITY_SESSION] round='* ]] || { s_fail; return 1; }
+    # the session is left as round 1 (no owned entry was added) and the lock is released
+    grep -q '^round=1$' "$SESSION" && ! grep -q '^owned=' "$SESSION" && s_no_lock
+}
+case_s46_snapshot_changed_continuation() {
+    s_new; s_run --session "$SESSION"; [[ $S_CODE -eq 0 ]] || { s_fail; return 1; }
+    cp "$SESSION" "$SHIM/sess.before"
+    FAKE_AGY_WRITE_FILE="$SESSION.snapshot" FAKE_AGY_WRITE_CONTENT=changed s_run --session "$SESSION"
+    [[ $S_CODE -eq 4 && "$S_ERR" == *'the snapshot changed during the run'* && "$S_OUT" != *'[ANTIGRAVITY_SESSION] round='* ]] || { s_fail; return 1; }
+    cmp -s "$SESSION" "$SHIM/sess.before" && s_no_lock
+}
+case_s46_session_file_changed() {
+    # agy rewrites the session file: the check still runs, the file is not written over (exit 4)
+    s_new; s_run --session "$SESSION"; [[ $S_CODE -eq 0 ]] || { s_fail; return 1; }
+    FAKE_AGY_WRITE_FILE="$SESSION" s_run --session "$SESSION"
+    [[ $S_CODE -eq 4 && "$S_OUT" == *'--- git status --short ---'* ]] || { s_fail; return 1; }
+    [[ "$S_ERR" == *'Could not update session file'* && "$S_ERR" == *'the session file changed during the run'* && "$S_OUT" != *'[ANTIGRAVITY_SESSION] round='* ]] || { s_fail; return 1; }
+    [[ "$(cat "$SESSION")" == 'fake change' ]] && s_no_lock && [[ -z "$(ls "$SESSION".tmp.* 2>/dev/null)" ]]
+}
+case_s46_session_file_replaced_by_dir() {
+    # the session file becomes a directory during the run: nothing is moved into it
+    s_new; s_run --session "$SESSION"; [[ $S_CODE -eq 0 ]] || { s_fail; return 1; }
+    FAKE_AGY_DIRREP="$SESSION" s_run --session "$SESSION"
+    [[ $S_CODE -eq 4 && "$S_OUT" != *'[ANTIGRAVITY_SESSION] round='* ]] || { s_fail; return 1; }
+    [[ -d "$SESSION" && -z "$(ls -A "$SESSION")" && -z "$(ls "$SESSION".tmp.* 2>/dev/null)" ]] && s_no_lock
+}
+# 2. the lock: removed only when it still holds exactly what this run wrote
+case_s46_lock_removed_normally() {
+    s_new; s_run --session "$SESSION"
+    [[ $S_CODE -eq 0 && "$S_ERR" != *'session lock'* ]] && s_no_lock
+}
+case_s46_lock_replaced() {
+    s_new
+    FAKE_AGY_WRITE_FILE="$SESSION.lock" s_run --session "$SESSION"
+    [[ $S_CODE -eq 0 && "$S_OUT" == *'[ANTIGRAVITY_SESSION] round=1 '* ]] || { s_fail; return 1; }
+    [[ -f "$SESSION.lock" && "$(cat "$SESSION.lock")" == 'fake change' && "$S_ERR" == *'session lock was changed'* ]]
+}
+case_s46_lock_extra_content() {
+    # a lock that still holds this run's text but has more in it is not removed either
+    s_new
+    FAKE_AGY_APPEND_FILE="$SESSION.lock" s_run --session "$SESSION"
+    [[ $S_CODE -eq 0 && "$S_ERR" == *'session lock was changed'* ]] || { s_fail; return 1; }
+    [[ -f "$SESSION.lock" && "$(grep -c . "$SESSION.lock")" -eq 2 ]]
+}
+case_s46_lock_blocks_close() {
+    s_new; s_run --session "$SESSION"; [[ $S_CODE -eq 0 ]] || { s_fail; return 1; }
+    printf 'pid=1 time=t token=zzz\n' >"$SESSION.lock"
+    s_close
+    [[ $S_CODE -eq 1 && "$S_ERR" == *'locked'* && "$S_ERR" == *'token=zzz'* ]] || { s_fail; return 1; }
+    [[ -f "$SESSION" && -f "$SESSION.snapshot" && "$(cat "$SESSION.lock")" == 'pid=1 time=t token=zzz' ]]
+}
+
+# 3. snapshot_sha256: recorded in round 1, kept by every round, checked before a continuation and by --close-session
+case_s46_sha_recorded() {
+    s_new; s_run --session "$SESSION"; [[ $S_CODE -eq 0 ]] || { s_fail; return 1; }
+    local want; want="$(s_sha_of "$SESSION.snapshot")"
+    [[ "$(grep -c '^snapshot_sha256=' "$SESSION")" -eq 1 && "$(grep '^snapshot_sha256=' "$SESSION")" == "snapshot_sha256=$want" ]] || return 1
+    [[ "$(grep -c '^version=1$' "$SESSION")" -eq 1 ]] || return 1
+    FAKE_AGY_WRITE_FILE="$ROOT/second.txt" s_run --session "$SESSION"; [[ $S_CODE -eq 0 ]] || { s_fail; return 1; }
+    [[ "$(grep -c '^snapshot_sha256=' "$SESSION")" -eq 1 && "$(grep '^snapshot_sha256=' "$SESSION")" == "snapshot_sha256=$want" ]]
+}
+m_no_sha() { sed -i '/^snapshot_sha256=/d' "$SESSION"; }
+m_bad_sha() { sed -i 's/^snapshot_sha256=.*/snapshot_sha256=XYZ/' "$SESSION"; }
+m_upper_sha() { sed -i "s/^snapshot_sha256=.*/snapshot_sha256=$(printf 'A%.0s' $(seq 1 64))/" "$SESSION"; }
+m_dup_sha() { local l; l="$(grep '^snapshot_sha256=' "$SESSION")"; printf '%s\n' "$l" >>"$SESSION"; }
+m_sidecar_replaced() { printf 'another regular file\n' >"$SESSION.snapshot"; }
+m_sidecar_dir() { rm -f "$SESSION.snapshot"; mkdir "$SESSION.snapshot"; }
+m_sidecar_missing() { rm -f "$SESSION.snapshot"; }
+m_owned_empty() { printf 'owned=\n' >>"$SESSION"; }
+m_owned_undecodable() { printf 'owned=!!!\n' >>"$SESSION"; }
+s_corrupt() {
+    # s_corrupt continue|close EXPECTED_TEXT MUTATION: a valid session (and snapshot) is mutated; the helper must stop
+    # with exit 1 saying EXPECTED_TEXT, must not start agy, and must change or remove nothing
+    local mode="$1" expect="$2" mut="$3"
+    s_new; s_run --session "$SESSION"; [[ $S_CODE -eq 0 ]] || { s_fail; return 1; }
+    "$mut"
+    cp "$SESSION" "$SHIM/sess.before"; if [[ -f "$SESSION.snapshot" ]]; then cp "$SESSION.snapshot" "$SHIM/snap.before"; else rm -f "$SHIM/snap.before"; fi
+    rm -f "$SHIM/argv"
+    if [[ "$mode" == close ]]; then s_close; else s_run --session "$SESSION"; fi
+    [[ $S_CODE -eq 1 && "$S_ERR" == *"$expect"* ]] || { echo "  expected: $expect" >&2; s_fail; return 1; }
+    [[ "$S_OUT" != *'closed path='* ]] || return 1
+    s_agy_ran && return 1
+    cmp -s "$SESSION" "$SHIM/sess.before" || return 1
+    if [[ -f "$SHIM/snap.before" ]]; then cmp -s "$SESSION.snapshot" "$SHIM/snap.before" || return 1; fi
+    s_no_lock
+}
+case_s46_cont_no_sha() { s_corrupt continue 'no snapshot_sha256 field' m_no_sha && [[ "$S_ERR" == *'older version'* && "$S_ERR" == *'by hand'* ]]; }
+case_s46_cont_bad_sha() { s_corrupt continue 'not a sha256 value' m_bad_sha; }
+case_s46_cont_upper_sha() { s_corrupt continue 'not a sha256 value' m_upper_sha; }
+case_s46_cont_dup_sha() { s_corrupt continue "duplicated or missing 'snapshot_sha256'" m_dup_sha; }
+case_s46_cont_sidecar_replaced() { s_corrupt continue 'does not match the checksum' m_sidecar_replaced; }
+case_s46_cont_sidecar_dir() { s_corrupt continue 'not a regular file' m_sidecar_dir; }
+case_s46_cont_sidecar_missing() { s_corrupt continue 'Session snapshot not found' m_sidecar_missing; }
+case_s46_cont_owned_empty() { s_corrupt continue 'empty owned entry' m_owned_empty; }
+case_s46_cont_owned_undecodable() { s_corrupt continue 'unreadable owned entry' m_owned_undecodable; }
+case_s46_sidecar_replaced_keeps_files() {
+    # the replaced sidecar is exactly what was left there: the helper changes nothing (checked by s_corrupt) and does not
+    # replace it with a fresh snapshot
+    s_new; s_run --session "$SESSION"; [[ $S_CODE -eq 0 ]] || { s_fail; return 1; }
+    m_sidecar_replaced
+    s_run --session "$SESSION"
+    [[ $S_CODE -eq 1 && "$(cat "$SESSION.snapshot")" == 'another regular file' ]]
+}
+
+# 4. --close-session: the same validation as a continuation; nothing is deleted unless everything matches
+case_s46_close_ok() {
+    s_new; s_run --session "$SESSION"; [[ $S_CODE -eq 0 ]] || { s_fail; return 1; }
+    FAKE_AGY_WRITE_FILE="$ROOT/second.txt" s_run --session "$SESSION"; [[ $S_CODE -eq 0 ]] || { s_fail; return 1; }
+    s_close
+    [[ $S_CODE -eq 0 && "$S_OUT" == "[ANTIGRAVITY_SESSION] closed path=$SESSION" ]] || { s_fail; return 1; }
+    [[ ! -e "$SESSION" && ! -e "$SESSION.snapshot" ]] && s_no_lock
+}
+case_s46_close_sidecar_missing() {
+    s_new; s_run --session "$SESSION"; [[ $S_CODE -eq 0 ]] || { s_fail; return 1; }
+    rm -f "$SESSION.snapshot"
+    s_close
+    [[ $S_CODE -eq 0 && "$S_OUT" == *'[ANTIGRAVITY_SESSION] closed'* && "$S_ERR" == *'already missing'* ]] || { s_fail; return 1; }
+    [[ ! -e "$SESSION" && ! -e "$SESSION.snapshot" ]] && s_no_lock
+}
+case_s46_close_sidecar_replaced() { s_corrupt close 'does not match the checksum' m_sidecar_replaced && [[ "$S_ERR" == *'by hand'* ]]; }
+case_s46_close_sidecar_dir() { s_corrupt close 'not a regular file' m_sidecar_dir; }
+case_s46_close_no_sha() { s_corrupt close 'no snapshot_sha256 field' m_no_sha; }
+case_s46_close_bad_sha() { s_corrupt close 'not a sha256 value' m_bad_sha; }
+case_s46_close_non_session() {
+    # a file that is not a session of this helper is never removed (and its neighbour .snapshot stays)
+    s_new; printf 'hello\n' >"$SESSION"; printf 'snap\n' >"$SESSION.snapshot"
+    s_close
+    [[ $S_CODE -eq 1 && "$S_ERR" == *'Session file is invalid'* ]] || { s_fail; return 1; }
+    [[ "$(cat "$SESSION")" == hello && "$(cat "$SESSION.snapshot")" == snap ]] && s_no_lock
+}
+s46_session_as_link() {
+    # round 1, then the session file is moved away and a link to it is put at the session path
+    s_new; rm -f "$SESSION.moved"; s_run --session "$SESSION"; [[ $S_CODE -eq 0 ]] || return 1
+    mv -- "$SESSION" "$SESSION.moved"
+    MSYS=winsymlinks:nativestrict ln -s -- "$SESSION.moved" "$SESSION"
+    S46_MOVED_BEFORE="$(cat "$SESSION.moved")"; S46_SNAP_BEFORE="$(cat "$SESSION.snapshot")"; rm -f "$SHIM/argv"
+}
+s46_session_link_untouched() {
+    [[ $S_CODE -eq 1 && "$S_ERR" == *'Session file must not be a link'* ]] || { s_fail; return 1; }
+    [[ -L "$SESSION" && "$(cat "$SESSION.moved")" == "$S46_MOVED_BEFORE" && "$(cat "$SESSION.snapshot")" == "$S46_SNAP_BEFORE" ]] || { s_fail; return 1; }
+    ! s_agy_ran && s_no_lock
+}
+case_s46_close_session_link() {
+    s_can_link || { echo "SKIP: this host cannot create native symbolic links (s46_close_session_link)" >&2; return 0; }
+    s46_session_as_link || { s_fail; return 1; }
+    s_close
+    local rc=0; s46_session_link_untouched || rc=1
+    rm -f "$SESSION" "$SESSION.moved"; return $rc
+}
+case_s46_cont_session_link() {
+    s_can_link || { echo "SKIP: this host cannot create native symbolic links (s46_cont_session_link)" >&2; return 0; }
+    s46_session_as_link || { s_fail; return 1; }
+    s_run --session "$SESSION"
+    local rc=0; s46_session_link_untouched || rc=1
+    rm -f "$SESSION" "$SESSION.moved"; return $rc
+}
+case_s46_close_unknown_field() {
+    s_new; s_run --session "$SESSION"; [[ $S_CODE -eq 0 ]] || { s_fail; return 1; }
+    printf 'foo=bar\n' >>"$SESSION"
+    s_close
+    [[ $S_CODE -eq 1 && "$S_ERR" == *'unknown field foo'* && -f "$SESSION" && -f "$SESSION.snapshot" ]]
+}
+case_s46_close_other_repo() {
+    s_new; s_run --session "$SESSION"; [[ $S_CODE -eq 0 ]] || { s_fail; return 1; }
+    local r2="$SHIM/s46repo2"; rm -rf "$r2"; mkdir -p "$r2"; git -C "$r2" init -q
+    S_REPO="$r2" s_close
+    [[ $S_CODE -eq 1 && "$S_ERR" == *'different repository'* ]] || { s_fail; return 1; }
+    [[ -f "$SESSION" && -f "$SESSION.snapshot" ]] && s_no_lock
+}
+
+# 5. git status options: --ignore-submodules=none and --untracked-files=all
+s46_sub_add() {
+    local src="$SHIM/s46subsrc"
+    rm -rf "$src"; mkdir -p "$src"
+    git -C "$src" init -q
+    git -C "$src" config user.email test@example.com; git -C "$src" config user.name Test; git -C "$src" config core.autocrlf false
+    printf 'one\n' >"$src/f.txt"; git -C "$src" add f.txt; git -C "$src" commit -qm one
+    git -C "$ROOT" -c protocol.file.allow=always submodule add -q "$src" sub >/dev/null 2>&1 || return 1
+    git -C "$ROOT" commit -qm sub >/dev/null 2>&1 || return 1
+    git -C "$ROOT" config diff.ignoreSubmodules all
+}
+s46_sub_dirty() {
+    printf 'two\n' >>"$ROOT/sub/f.txt"
+    # as intended, the default view hides the change and the explicit option shows it
+    [[ -z "$(git -C "$ROOT" status --porcelain -- sub)" && -n "$(git -C "$ROOT" status --porcelain --ignore-submodules=none -- sub)" ]]
+}
+case_s46_submodule_plain() {
+    s_new
+    { s46_sub_add && s46_sub_dirty; } || { echo "SKIP: cannot build the submodule test repository (s46_submodule_plain)" >&2; return 0; }
+    s_run
+    [[ $S_CODE -eq 1 && "$S_ERR" == *'must be clean'* ]] && ! s_agy_ran
+}
+case_s46_submodule_session_start() {
+    s_new
+    { s46_sub_add && s46_sub_dirty; } || { echo "SKIP: cannot build the submodule test repository (s46_submodule_session_start)" >&2; return 0; }
+    s_run --session "$SESSION"
+    [[ $S_CODE -eq 1 && "$S_ERR" == *'must be clean'* && ! -e "$SESSION" && ! -e "$SESSION.snapshot" ]] && ! s_agy_ran && s_no_lock
+}
+case_s46_submodule_outside() {
+    s_new
+    s46_sub_add || { echo "SKIP: cannot build the submodule test repository (s46_submodule_outside)" >&2; return 0; }
+    s_run --session "$SESSION"; [[ $S_CODE -eq 0 ]] || { s_fail; return 1; }
+    s46_sub_dirty || { echo "SKIP: the submodule change is not hidden here (s46_submodule_outside)" >&2; return 0; }
+    rm -f "$SHIM/argv"
+    s_run --session "$SESSION"
+    [[ $S_CODE -eq 1 && "$S_ERR" == *'outside this delegation session: sub'* ]] && ! s_agy_ran && s_no_lock
+}
+case_s46_untracked_hidden() {
+    # status.showUntrackedFiles=no must not hide an untracked file from the clean-tree check (plain run and new session)
+    s_new; git -C "$ROOT" config status.showUntrackedFiles no
+    echo x >"$ROOT/untracked.txt"
+    [[ -z "$(git -C "$ROOT" status --porcelain)" ]] || { echo "SKIP: showUntrackedFiles=no does not hide the file here (s46_untracked_hidden)" >&2; return 0; }
+    s_run
+    [[ $S_CODE -eq 1 && "$S_ERR" == *'must be clean'* ]] || { s_fail; return 1; }
+    s_run --session "$SESSION"
+    [[ $S_CODE -eq 1 && "$S_ERR" == *'must be clean'* && ! -e "$SESSION" ]] && ! s_agy_ran
+}
+
+# 6. failures after agy ran are a session update failure (exit 4), not an exit 1 from a die
+s46_make_shims() {
+    local d="$SHIM/s46shim" real_git real_mktemp
+    real_git="$(command -v git)"; real_mktemp="$(command -v mktemp)"
+    rm -rf "$d"; mkdir -p "$d"
+    cat >"$d/git" <<EOF
+#!/usr/bin/env bash
+# fails "git ... -z ..." on demand (only the session code reads the status with -z)
+for a in "\$@"; do
+    if [[ "\$a" == "-z" && -n "\${S46_GIT_FAIL_Z:-}" ]]; then echo "simulated failure" >&2; exit 128; fi
+done
+exec "$real_git" "\$@"
+EOF
+    cat >"$d/mktemp" <<EOF
+#!/usr/bin/env bash
+# fails the temporary file of the status listing on demand
+if [[ -n "\${S46_MKTEMP_FAIL:-}" && "\$*" == *antigravity_status* ]]; then echo "simulated failure" >&2; exit 1; fi
+exec "$real_mktemp" "\$@"
+EOF
+    chmod +x "$d/git" "$d/mktemp"
+    S46_SHIM="$d"
+}
+case_s46_post_run_status_failure() {
+    s_new; s46_make_shims
+    S_PATH_PREFIX="$S46_SHIM" S46_GIT_FAIL_Z=1 s_run --session "$SESSION"
+    [[ $S_CODE -eq 4 ]] || { s_fail; return 1; }
+    [[ "$S_ERR" == *'Could not update session file'* && "$S_ERR" == *'Could not read Git status'* && "$S_OUT" != *'[ANTIGRAVITY_SESSION] round='* ]] || { s_fail; return 1; }
+    s_agy_ran && grep -q '^round=1$' "$SESSION" && s_no_lock
+}
+case_s46_post_run_mktemp_failure() {
+    s_new; s46_make_shims
+    S_PATH_PREFIX="$S46_SHIM" S46_MKTEMP_FAIL=1 s_run --session "$SESSION"
+    [[ $S_CODE -eq 4 ]] || { s_fail; return 1; }
+    [[ "$S_ERR" == *'Could not update session file'* && "$S_ERR" == *'temporary file'* && "$S_OUT" != *'[ANTIGRAVITY_SESSION] round='* ]] || { s_fail; return 1; }
+    s_agy_ran && s_no_lock
+}
+case_s46_pre_run_status_failure_still_dies() {
+    # before agy the failure is still a die (exit 1) and agy is not started
+    s_new; s_run --session "$SESSION"; [[ $S_CODE -eq 0 ]] || { s_fail; return 1; }
+    s46_make_shims; rm -f "$SHIM/argv"
+    S_PATH_PREFIX="$S46_SHIM" S46_GIT_FAIL_Z=1 s_run --session "$SESSION"
+    [[ $S_CODE -eq 1 && "$S_ERR" == *'Could not read Git status'* ]] && ! s_agy_ran && s_no_lock
+}
+case_s46_pre_run_mktemp_failure_still_dies() {
+    s_new; s_run --session "$SESSION"; [[ $S_CODE -eq 0 ]] || { s_fail; return 1; }
+    s46_make_shims; rm -f "$SHIM/argv"
+    S_PATH_PREFIX="$S46_SHIM" S46_MKTEMP_FAIL=1 s_run --session "$SESSION"
+    [[ $S_CODE -eq 1 && "$S_ERR" == *'temporary file'* ]] && ! s_agy_ran && s_no_lock
+}
+
+# 7. session_write on its own (its definition is read from the script)
+S46_SHA="$(printf '%064d' 0 | tr '0' 'a')"
+s46_sw_load() {
+    ROOT="/r"
+    eval "$(sed -n '/^b64e() /p' "$IMPLEMENT")"
+    eval "$(sed -n '/^session_write() {/,/^}/p' "$IMPLEMENT")"
+}
+case_s46_write_ok() {
+    local d="$SHIM/s46sw"; rm -rf "$d"; mkdir -p "$d"; : >"$d/dest"
+    ( s46_sw_load; session_write "$d/dest" "$d/dest.snapshot" "$S46_SHA" 3 a.txt "b c.txt" ) || return 1
+    grep -q '^version=1$' "$d/dest" && grep -q '^round=3$' "$d/dest" && grep -q "^snapshot_sha256=$S46_SHA\$" "$d/dest" || return 1
+    [[ "$(grep -c '^owned=' "$d/dest")" -eq 2 && "$(ls -A "$d")" == "dest" ]]
+}
+case_s46_write_replaces_existing() {
+    local d="$SHIM/s46sw"; rm -rf "$d"; mkdir -p "$d"; printf 'old\n' >"$d/dest"
+    ( s46_sw_load; session_write "$d/dest" "$d/dest.snapshot" "$S46_SHA" 2 ) || return 1
+    grep -q '^round=2$' "$d/dest" && [[ "$(ls -A "$d")" == "dest" ]]
+}
+case_s46_write_bad_sha() {
+    local d="$SHIM/s46sw"; rm -rf "$d"; mkdir -p "$d"; printf 'old\n' >"$d/dest"
+    if ( s46_sw_load; session_write "$d/dest" "$d/dest.snapshot" "XYZ" 1 ); then return 1; fi
+    [[ "$(cat "$d/dest")" == old && "$(ls -A "$d")" == "dest" ]]
+}
+case_s46_write_dest_dir() {
+    local d="$SHIM/s46sw"; rm -rf "$d"; mkdir -p "$d/dest"
+    if ( s46_sw_load; session_write "$d/dest" "$d/dest.snapshot" "$S46_SHA" 1 a.txt ); then return 1; fi
+    [[ -d "$d/dest" && -z "$(ls -A "$d/dest")" && "$(ls -A "$d")" == "dest" ]]
+}
+case_s46_write_dest_link() {
+    s_can_link || { echo "SKIP: this host cannot create native symbolic links (s46_write_dest_link)" >&2; return 0; }
+    local d="$SHIM/s46sw"; rm -rf "$d"; mkdir -p "$d"; printf 'target\n' >"$d/real"
+    MSYS=winsymlinks:nativestrict ln -s -- "$d/real" "$d/dest"
+    if ( s46_sw_load; session_write "$d/dest" "$d/dest.snapshot" "$S46_SHA" 1 a.txt ); then return 1; fi
+    [[ -L "$d/dest" && "$(cat "$d/real")" == target && -z "$(ls "$d"/dest.tmp.* 2>/dev/null)" ]]
+}
+case_s46_write_readonly_dir() {
+    # the temporary file cannot be created: the existing file stays as it was
+    local d="$SHIM/s46sw"; rm -rf "$d"; mkdir -p "$d"; printf 'old\n' >"$d/dest"; chmod a-w "$d"
+    if ( : >"$d/probe" ) 2>/dev/null; then rm -f "$d/probe"; chmod u+w "$d"; echo "SKIP: the directory cannot be made read-only here (s46_write_readonly_dir)" >&2; return 0; fi
+    local rc=0
+    if ( s46_sw_load; session_write "$d/dest" "$d/dest.snapshot" "$S46_SHA" 1 a.txt ); then rc=1; fi
+    chmod u+w "$d"
+    [[ $rc -eq 0 && "$(cat "$d/dest")" == old && "$(ls -A "$d")" == "dest" ]]
+}
 testcase() {
     local name="$1"; shift; total=$((total+1))
     if "$@"; then printf 'PASS: %s\n' "$name"; passed=$((passed+1)); else printf 'FAIL: %s\n' "$name"; fi
@@ -927,5 +1295,51 @@ testcase guard_hook_symlink_content case_guard_hook_symlink_content
 testcase guard_hookspath_symlink_content case_guard_hookspath_symlink_content
 testcase allow_dangerous_twice_rejected case_allow_dangerous_twice_rejected
 testcase allow_and_dangerous_together case_allow_and_dangerous_together
+testcase s46_plain_default_checks case_s46_plain_default_checks
+testcase s46_plain_snapshot_changed case_s46_plain_snapshot_changed
+testcase s46_snapshot_changed_new_session case_s46_snapshot_changed_new_session
+testcase s46_snapshot_changed_continuation case_s46_snapshot_changed_continuation
+testcase s46_session_file_changed case_s46_session_file_changed
+testcase s46_session_file_replaced_by_dir case_s46_session_file_replaced_by_dir
+testcase s46_lock_removed_normally case_s46_lock_removed_normally
+testcase s46_lock_replaced case_s46_lock_replaced
+testcase s46_lock_extra_content case_s46_lock_extra_content
+testcase s46_lock_blocks_close case_s46_lock_blocks_close
+testcase s46_sha_recorded case_s46_sha_recorded
+testcase s46_cont_no_sha case_s46_cont_no_sha
+testcase s46_cont_bad_sha case_s46_cont_bad_sha
+testcase s46_cont_upper_sha case_s46_cont_upper_sha
+testcase s46_cont_dup_sha case_s46_cont_dup_sha
+testcase s46_cont_sidecar_replaced case_s46_cont_sidecar_replaced
+testcase s46_cont_sidecar_dir case_s46_cont_sidecar_dir
+testcase s46_cont_sidecar_missing case_s46_cont_sidecar_missing
+testcase s46_cont_owned_empty case_s46_cont_owned_empty
+testcase s46_cont_owned_undecodable case_s46_cont_owned_undecodable
+testcase s46_sidecar_replaced_keeps_files case_s46_sidecar_replaced_keeps_files
+testcase s46_close_ok case_s46_close_ok
+testcase s46_close_sidecar_missing case_s46_close_sidecar_missing
+testcase s46_close_sidecar_replaced case_s46_close_sidecar_replaced
+testcase s46_close_sidecar_dir case_s46_close_sidecar_dir
+testcase s46_close_no_sha case_s46_close_no_sha
+testcase s46_close_bad_sha case_s46_close_bad_sha
+testcase s46_close_non_session case_s46_close_non_session
+testcase s46_close_session_link case_s46_close_session_link
+testcase s46_cont_session_link case_s46_cont_session_link
+testcase s46_close_unknown_field case_s46_close_unknown_field
+testcase s46_close_other_repo case_s46_close_other_repo
+testcase s46_submodule_plain case_s46_submodule_plain
+testcase s46_submodule_session_start case_s46_submodule_session_start
+testcase s46_submodule_outside case_s46_submodule_outside
+testcase s46_untracked_hidden case_s46_untracked_hidden
+testcase s46_post_run_status_failure case_s46_post_run_status_failure
+testcase s46_post_run_mktemp_failure case_s46_post_run_mktemp_failure
+testcase s46_pre_run_status_failure_still_dies case_s46_pre_run_status_failure_still_dies
+testcase s46_pre_run_mktemp_failure_still_dies case_s46_pre_run_mktemp_failure_still_dies
+testcase s46_write_ok case_s46_write_ok
+testcase s46_write_replaces_existing case_s46_write_replaces_existing
+testcase s46_write_bad_sha case_s46_write_bad_sha
+testcase s46_write_dest_dir case_s46_write_dest_dir
+testcase s46_write_dest_link case_s46_write_dest_link
+testcase s46_write_readonly_dir case_s46_write_readonly_dir
 printf 'Passed: %d / %d\n' "$passed" "$total"
 [[ "$passed" -eq "$total" ]]

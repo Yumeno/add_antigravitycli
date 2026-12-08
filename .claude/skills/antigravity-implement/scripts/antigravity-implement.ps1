@@ -14,6 +14,24 @@
 )
 [Console]::OutputEncoding = New-Object Text.UTF8Encoding($false)
 $OutputEncoding = [Console]::OutputEncoding
+# Sessions (continued delegation): -Session <path> keeps the snapshot of round 1 next to the session file
+# (<path>.snapshot) and lets a later round start on a dirty tree as long as every dirty path was touched by an
+# earlier round of the same session (-AdoptChanges adds the paths outside the session; -CloseSession removes the
+# session). Session file (JSON, version stays 1): version, repo, snapshot, snapshot_sha256 (64 lower-case hex of the
+# sidecar, written in round 1 and kept by every later round), round, owned.
+# Checks added for sessions and for plain runs:
+#   - before agy starts, the snapshot used for the check (and in a session the session file) is fingerprinted in
+#     memory; after the git guard passes and before "antigravity-verify check" it is fingerprinted again. A changed
+#     snapshot: no check ([ANTIGRAVITY_VERIFY_ERROR]), exit 1, or exit 4 in a session (the session is not
+#     updated). A changed session file: the check runs, the file is not written over, exit 4.
+#   - a continuation refuses to run (exit 1, agy is not started) when the sidecar is not a regular file or its
+#     sha256 differs from snapshot_sha256; -CloseSession validates the session like a continuation and deletes the
+#     sidecar and the session file only when the sidecar matches (a missing sidecar is reported on stderr).
+#   - owned paths are compared exactly (case-sensitive); git status is read with --ignore-submodules=none.
+#   - the session file is replaced through a temporary file next to it and read back; the lock file is removed
+#     only when it still holds exactly what this run wrote.
+# Exit codes are unchanged: 1 preflight/error, 3 antigravity-verify violation, 4 session update failure,
+# 6 git control files changed during the run, 7 git guard could not record before the run.
 function Remove-AllowTemp {
     if ($script:allowTemp) { Remove-Item -LiteralPath $script:allowTemp -Force -ErrorAction SilentlyContinue; $script:allowTemp = "" }
 }
@@ -486,6 +504,36 @@ function Test-IsLink([string]$Path) {
     $item = Get-Item -LiteralPath $Path -Force
     return (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)
 }
+function Test-ReparsePoint([string]$Path) {
+    # true for a link of any kind, a dangling one included (the attributes of the entry itself are read)
+    try { return (([IO.File]::GetAttributes($Path) -band [IO.FileAttributes]::ReparsePoint) -ne 0) } catch { return $false }
+}
+# Lower-case hex sha256 of a regular file's content.
+function Get-FileSha256([string]$Path) {
+    $fs = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+    try {
+        $sha = [Security.Cryptography.SHA256]::Create()
+        try { return ([BitConverter]::ToString($sha.ComputeHash($fs))).Replace("-", "").ToLowerInvariant() } finally { $sha.Dispose() }
+    } finally { $fs.Dispose() }
+}
+# A fingerprint (kind and content hash) that is only ever kept in memory, so that a change made to the snapshot or to
+# the session file while agy ran can be noticed afterwards (reads files only, no git).
+function Get-Fingerprint([string]$Path) {
+    if ([IO.Directory]::Exists($Path)) { return "dir" }
+    if (-not [IO.File]::Exists($Path)) { return "missing" }
+    if (Test-ReparsePoint $Path) { return "link" }
+    return "file " + (Get-FileSha256 $Path)
+}
+# Unique (exact, ordinal comparison: git reports a path with the case it has in the index, and a name that differs
+# only in case is a different path for the "owned" check) and sorted in ordinal order. Callers wrap the call in @().
+function Get-SortedUnique([string[]]$Items) {
+    $set = New-Object 'Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
+    foreach ($x in @($Items)) { if ($x) { [void]$set.Add($x) } }
+    $arr = New-Object string[] $set.Count
+    $set.CopyTo($arr)
+    [Array]::Sort($arr, [StringComparer]::Ordinal)
+    return $arr
+}
 function New-FileExclusive([string]$Path) {
     # CreateNew fails if the file already exists, so a pre-existing link at
     # this path can never be followed when we first materialize it.
@@ -497,12 +545,14 @@ function New-FileExclusive([string]$Path) {
     }
 }
 
-function Get-DirtyPaths {
+function Get-DirtyPaths([switch]$Throw) {
     # Use -z output so filenames with spaces/unicode are unambiguous. For rename
     # entries ("R  old\0new\0") the old path is a separate NUL field that follows.
     # Fails closed: any non-zero git exit means the caller must not proceed.
-    $raw = & git -C $root -c core.excludesFile= status --porcelain=v1 --untracked-files=all -z 2>$null
-    if ($LASTEXITCODE -ne 0) { Fail 1 "Could not read Git status." }
+    # -Throw (used after agy ran): throws instead of leaving with exit 1, so the caller can report the failure as a
+    # session update failure (exit 4).
+    $raw = & git -C $root -c core.excludesFile= status --porcelain=v1 --untracked-files=all --ignore-submodules=none -z 2>$null
+    if ($LASTEXITCODE -ne 0) { if ($Throw) { throw "Could not read Git status." }; Fail 1 "Could not read Git status." }
     # PowerShell's native-output capture splits on newlines, not NUL, so a
     # multi-line $raw must be rejoined with actual newlines before splitting on
     # NUL -- otherwise a NUL-adjacent newline would be silently dropped.
@@ -525,7 +575,7 @@ function Get-DirtyPaths {
         }
         $i++
     }
-    return @($paths | Sort-Object -Unique)
+    return (Get-SortedUnique $paths.ToArray())
 }
 
 function Test-OwnedPathValid([string]$Path) {
@@ -543,15 +593,19 @@ function Read-SessionStrict([string]$Path, [string]$ExpectedSnapshot) {
     $props = @($obj.PSObject.Properties | ForEach-Object { $_.Name })
     $dupes = @($props | Group-Object | Where-Object { $_.Count -gt 1 })
     if ($dupes.Count) { Fail 1 "Session file is invalid: duplicated field '$($dupes[0].Name)'." }
-    $known = @("version","repo","snapshot","round","owned")
+    $known = @("version","repo","snapshot","snapshot_sha256","round","owned")
     $unknown = @($props | Where-Object { $known -notcontains $_ })
     if ($unknown.Count) { Fail 1 "Session file is invalid: unknown field '$($unknown[0])'." }
     foreach ($req in @("version","repo","snapshot","round")) {
         if (-not ($props -contains $req)) { Fail 1 "Session file is invalid: missing field '$req'." }
     }
+    if (-not ($props -contains "snapshot_sha256")) {
+        Fail 1 "Session file is invalid: it has no snapshot_sha256 field (it was created by an older version of this script). Remove the session file and its .snapshot file by hand and start the session again: $Path"
+    }
     if ($obj.version -ne 1) { Fail 1 "Session file is invalid: unsupported version." }
     if ($obj.repo -isnot [string] -or $obj.repo -ine $root) { Fail 1 "Session belongs to a different repository: $($obj.repo)" }
     if ($obj.snapshot -isnot [string] -or $obj.snapshot -ine $ExpectedSnapshot) { Fail 1 "Session file is invalid: unexpected snapshot path: $($obj.snapshot)" }
+    if ($obj.snapshot_sha256 -isnot [string] -or $obj.snapshot_sha256 -cnotmatch '^[0-9a-f]{64}$') { Fail 1 "Session file is invalid: snapshot_sha256 is not a sha256 value." }
     $roundOk = $false
     if ($obj.round -is [int] -or $obj.round -is [long]) { if ([int64]$obj.round -ge 1) { $roundOk = $true } }
     if (-not $roundOk) { Fail 1 "Session file is invalid: round is not a positive integer: $($obj.round)" }
@@ -560,37 +614,84 @@ function Read-SessionStrict([string]$Path, [string]$ExpectedSnapshot) {
         if ($null -ne $obj.owned) { $ownedList = @($obj.owned) }
     }
     foreach ($p in $ownedList) { Test-OwnedPathValid ([string]$p) }
-    return [ordered]@{ round = [int]$obj.round; owned = @($ownedList | ForEach-Object { [string]$_ }) }
+    return [ordered]@{ round = [int]$obj.round; owned = @($ownedList | ForEach-Object { [string]$_ }); sha = [string]$obj.snapshot_sha256 }
 }
 
-function Write-Session([string]$Path, [string]$Snap, [int]$Round, [string[]]$Owned) {
-    $obj = [ordered]@{ version=1; repo=$root; snapshot=$Snap; round=$Round; owned=@($Owned) }
-    [IO.File]::WriteAllText($Path, ($obj | ConvertTo-Json -Depth 8), (New-Object Text.UTF8Encoding($false)))
+# Writes a temporary file next to the session file (exclusive create, so it is always a file this call made) and
+# replaces the session file with it, so a failure never leaves a half-written session file and never removes an
+# existing one. The destination must be an existing regular file (not a directory or a link); after the replace it is
+# read back and must hold exactly what was written. Throws on any failure; only the temporary and backup files this
+# call created are ever removed.
+function Write-Session([string]$Path, [string]$Snap, [string]$SnapSha, [int]$Round, [string[]]$Owned) {
+    if ($SnapSha -cnotmatch '^[0-9a-f]{64}$') { throw "invalid snapshot checksum" }
+    $obj = [ordered]@{ version=1; repo=$root; snapshot=$Snap; snapshot_sha256=$SnapSha; round=$Round; owned=@($Owned) }
+    $bytes = (New-Object Text.UTF8Encoding($false)).GetBytes(($obj | ConvertTo-Json -Depth 8))
+    if (-not [IO.File]::Exists($Path) -or (Test-ReparsePoint $Path)) { throw "The session file is not a regular file: $Path" }
+    $tmp = "$Path.tmp." + [guid]::NewGuid().ToString("N")
+    $bak = "$Path.bak." + [guid]::NewGuid().ToString("N")
+    $fs = [IO.File]::Open($tmp, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+    try {
+        try { $fs.Write($bytes, 0, $bytes.Length) } finally { $fs.Dispose() }
+        [IO.File]::Replace($tmp, $Path, $bak)
+        try { if ([IO.File]::Exists($bak)) { [IO.File]::Delete($bak) } } catch { }
+    } catch {
+        try { if ([IO.File]::Exists($tmp)) { [IO.File]::Delete($tmp) } } catch { }
+        throw
+    }
+    if (-not [IO.File]::Exists($Path) -or (Test-ReparsePoint $Path)) { throw "The session file is not a regular file after the update: $Path" }
+    $back = [IO.File]::ReadAllBytes($Path)
+    if ($back.Length -ne $bytes.Length) { throw "The session file does not hold what was written: $Path" }
+    for ($bi = 0; $bi -lt $bytes.Length; $bi++) { if ($back[$bi] -ne $bytes[$bi]) { throw "The session file does not hold what was written: $Path" } }
 }
 
 $lockPath = $null
 $lockHeld = $false
+$lockContent = ""
 function Enter-SessionLock([string]$Path) {
+    # Exclusive create. The lock counts as held from the moment it exists, and the exact text this run wrote is kept
+    # in memory: Exit-SessionLock removes the file only when it still holds exactly that text.
     $script:lockPath = "$Path.lock"
+    $fs = $null
     try {
-        $fs = [IO.File]::Open($script:lockPath, [IO.FileMode]::CreateNew)
-        $writer = New-Object IO.StreamWriter($fs, (New-Object Text.UTF8Encoding($false)))
-        $iso = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
-        $writer.Write("pid=$PID time=$iso`n")
-        $writer.Flush(); $writer.Close(); $fs.Close()
-        $script:lockHeld = $true
+        $fs = [IO.File]::Open($script:lockPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
     } catch {
         $info = ""
-        if (Test-Path -LiteralPath $script:lockPath -PathType Leaf) {
-            $info = (Get-Content -LiteralPath $script:lockPath -Raw -ErrorAction SilentlyContinue)
+        if ([IO.File]::Exists($script:lockPath)) {
+            try { $info = ([IO.File]::ReadAllText($script:lockPath, (New-Object Text.UTF8Encoding($false)))) -replace "[\r\n]+", " " } catch { }
         }
-        Fail 1 "Session is locked by another run (lock: $($script:lockPath), $info). Remove the lock file manually if that run is no longer active."
+        Fail 1 "Session is locked by another run (lock: $($script:lockPath), $($info.Trim())). Remove the lock file manually if that run is no longer active."
+    }
+    $script:lockHeld = $true
+    try {
+        try {
+            $iso = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+            $script:lockContent = "pid=$PID time=$iso token=$([guid]::NewGuid().ToString('N'))`n"
+            $lockBytes = (New-Object Text.UTF8Encoding($false)).GetBytes($script:lockContent)
+            $fs.Write($lockBytes, 0, $lockBytes.Length)
+        } finally { $fs.Dispose() }
+    } catch {
+        # the content could not be written: the empty lock this run just created is removed again
+        $script:lockHeld = $false
+        try { Remove-Item -LiteralPath $script:lockPath -Force -ErrorAction Stop } catch { }
+        Fail 1 "Unable to write the session lock: $($script:lockPath)"
     }
 }
 function Exit-SessionLock {
     if ($script:lockHeld) {
-        Remove-Item -LiteralPath $script:lockPath -Force -ErrorAction SilentlyContinue
         $script:lockHeld = $false
+        # only a lock whose whole content is exactly what this run wrote is removed; anything else is left in place
+        $cur = ""
+        try {
+            if ([IO.File]::Exists($script:lockPath) -and -not (Test-ReparsePoint $script:lockPath)) {
+                $cur = [IO.File]::ReadAllText($script:lockPath, (New-Object Text.UTF8Encoding($false)))
+            }
+        } catch { $cur = "" }
+        if ($script:lockContent -and $cur -ceq $script:lockContent) {
+            try { Remove-Item -LiteralPath $script:lockPath -Force -ErrorAction Stop }
+            catch { [Console]::Error.WriteLine("ANTIGRAVITY: warning: failed to remove the session lock: $($script:lockPath)") }
+        } else {
+            [Console]::Error.WriteLine("ANTIGRAVITY: warning: the session lock was changed during the run and is left in place: $($script:lockPath)")
+        }
     }
 }
 
@@ -607,8 +708,23 @@ if ($CloseSession) {
     Enter-SessionLock $sessionPath
     try {
         if (-not (Test-Path -LiteralPath $sessionPath -PathType Leaf)) { Fail 1 "Session file not found: $Session" }
-        Remove-Item -LiteralPath $sessionPath -Force -ErrorAction SilentlyContinue
-        Remove-Item -LiteralPath $snapshotSidecar -Force -ErrorAction SilentlyContinue
+        # only a valid session of this repository is removed (nothing is deleted when the file is something else)
+        $closeParsed = Read-SessionStrict $sessionPath $snapshotSidecar
+        if ([IO.File]::Exists($snapshotSidecar) -or [IO.Directory]::Exists($snapshotSidecar) -or (Test-ReparsePoint $snapshotSidecar)) {
+            if (-not [IO.File]::Exists($snapshotSidecar) -or (Test-ReparsePoint $snapshotSidecar)) {
+                Fail 1 "Session snapshot is not a regular file, nothing was removed (inspect the files and remove them by hand): $snapshotSidecar"
+            }
+            # only the file this session recorded is deleted: any other content is left in place and nothing is removed
+            try { $closeSha = Get-FileSha256 $snapshotSidecar } catch { Fail 1 "Unable to read the session snapshot, nothing was removed (inspect the files and remove them by hand): $snapshotSidecar" }
+            if ($closeSha -cne $closeParsed.sha) {
+                Fail 1 "Session snapshot does not match the checksum recorded in the session file, nothing was removed (inspect the files and remove them by hand): $snapshotSidecar"
+            }
+            # the snapshot goes first and the session file last, so a failed close can be repeated with the same command
+            try { Remove-Item -LiteralPath $snapshotSidecar -Force -ErrorAction Stop } catch { Fail 1 "Unable to remove the session snapshot: $snapshotSidecar" }
+        } else {
+            [Console]::Error.WriteLine("ANTIGRAVITY: the session snapshot was already missing: $snapshotSidecar")
+        }
+        try { Remove-Item -LiteralPath $sessionPath -Force -ErrorAction Stop } catch { Fail 1 "Unable to remove the session file: $sessionPath" }
         Write-Output "[ANTIGRAVITY_SESSION] closed path=$sessionPath"
         exit 0
     } finally { Exit-SessionLock }
@@ -625,27 +741,33 @@ try {
         $isContinuation = $true
         $parsed = Read-SessionStrict $sessionPath $snapshotSidecar
         $snapshot = $snapshotSidecar
-        if (-not (Test-Path -LiteralPath $snapshot -PathType Leaf)) { Fail 1 "Session snapshot not found: $snapshot" }
+        # the sidecar is identified by its content, not only by its name
+        if (-not [IO.File]::Exists($snapshot) -and -not [IO.Directory]::Exists($snapshot) -and -not (Test-ReparsePoint $snapshot)) { Fail 1 "Session snapshot not found: $snapshot" }
+        if (-not [IO.File]::Exists($snapshot) -or (Test-ReparsePoint $snapshot)) { Fail 1 "Session snapshot is not a regular file: $snapshot" }
+        try { $gotSha = Get-FileSha256 $snapshot } catch { Fail 1 "Unable to read the session snapshot: $snapshot" }
+        if ($gotSha -cne $parsed.sha) { Fail 1 "Session snapshot does not match the checksum recorded in the session file (it was replaced or modified): $snapshot . The session cannot be continued (-CloseSession refuses it too); inspect the files and remove them by hand." }
+        $snapSha = $parsed.sha
         # Verify the sidecar snapshot's own repo field matches before using it.
         $snapObj = Get-Content -LiteralPath $snapshot -Raw -Encoding UTF8 | ConvertFrom-Json
         if ($snapObj.repo -and ($snapObj.repo -ine $root)) { Fail 1 "Session snapshot belongs to a different repository: $($snapObj.repo)" }
         $owned = @($parsed.owned)
         $round = [int]$parsed.round + 1
         $dirtyNow = Get-DirtyPaths
-        $ownedSet = New-Object Collections.Generic.HashSet[string]([StringComparer]::OrdinalIgnoreCase)
+        # exact (case-sensitive) comparison: git reports a path with the case it has in the index
+        $ownedSet = New-Object 'Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
         foreach ($p in $owned) { [void]$ownedSet.Add($p) }
         $outside = @($dirtyNow | Where-Object { -not $ownedSet.Contains($_) })
         if ($outside.Count) {
             if (-not $AdoptChanges) {
                 Fail 1 "Working tree has changes outside this delegation session: $(Join-Display $outside)"
             }
-            $owned = @($owned + $outside | Sort-Object -Unique)
+            $owned = @(Get-SortedUnique @($owned + $outside))
             Write-Output "[ANTIGRAVITY_SESSION] adopted=$($outside.Count) paths=$(Join-Display $outside)"
             [Console]::Error.WriteLine("ANTIGRAVITY: adopted=$(Join-Display $outside)")
         }
     } else {
         if ($AdoptChanges) { Fail 1 "-AdoptChanges is only valid when continuing a session." }
-        $dirty = & git -C $root -c core.excludesFile= status --porcelain=v1 --untracked-files=all
+        $dirty = & git -C $root -c core.excludesFile= status --porcelain=v1 --untracked-files=all --ignore-submodules=none
         if ($LASTEXITCODE -ne 0) { Fail 1 "Could not read Git status" }
         if ($dirty) { Fail 1 "Working tree is not clean. Commit or stash changes before delegation." }
         if ($Session) {
@@ -660,7 +782,16 @@ try {
         if ($LASTEXITCODE -ne 0) { Fail $LASTEXITCODE "Could not create pre-execution snapshot." }
         if ($Session) {
             New-FileExclusive $sessionPath
-            Write-Session $sessionPath $snapshot 1 @()
+            # the checksum of the snapshot is recorded once, in round 1, and written again by every later round: the
+            # next round refuses to run when the sidecar no longer matches it
+            try {
+                $snapSha = Get-FileSha256 $snapshot
+                Write-Session $sessionPath $snapshot $snapSha 1 @()
+            } catch {
+                # both files were created by this run a moment ago: take them back so no half-made session is left
+                Remove-Item -LiteralPath $sessionPath,$snapshot -Force -ErrorAction SilentlyContinue
+                Fail 1 "Could not write the session file: $sessionPath"
+            }
         }
     }
 
@@ -705,6 +836,14 @@ try {
             Write-Output "[ANTIGRAVITY_GIT_GUARD_FAILED] The state of the files that control Git execution could not be recorded, so agy was not started and no further git command was run. $($_.Exception.Message)"
             exit 7
         }
+        # Fingerprints (kind and content hash), kept only in memory, of what the verification and the session depend
+        # on and agy could reach: the snapshot used for the check (a plain run's temporary snapshot too) and, in a
+        # session, the session file. A location outside the repository is not a protection by itself (agy's sandbox
+        # may allow it), so a change made during the run is detected afterwards, before the check.
+        try {
+            $fpSnapBefore = Get-Fingerprint $snapshot
+            if ($Session) { $fpSessBefore = Get-Fingerprint $sessionPath }
+        } catch { Fail 1 "Unable to fingerprint the snapshot or the session file." }
         & powershell -NoProfile -ExecutionPolicy Bypass -File $wrapper @procArgs
         $code = $LASTEXITCODE
         try { $guardChanges = @(Compare-GitGuardState $guardBefore (Get-GitGuardState $root)) }
@@ -714,30 +853,53 @@ try {
             Write-Output "[ANTIGRAVITY_GIT_CONFIG_CHANGED] Files that control Git execution changed during the run, so no git command was run (no verification, no session update; the working tree was left as is). Changed: $($guardChanges -join '; ')"
             exit 6
         }
-        & powershell -NoProfile -ExecutionPolicy Bypass -File $verify check -Repo $root -Snapshot $snapshot
-        $verifyCode = $LASTEXITCODE
+
+        # Did agy touch the snapshot or the session file? (reads files only, no git command)
+        $snapChanged = $false
+        $sessChanged = $false
+        try { $fpSnapAfter = Get-Fingerprint $snapshot } catch { $fpSnapAfter = "unreadable" }
+        if ($fpSnapAfter -cne $fpSnapBefore) { $snapChanged = $true }
+        if ($Session) {
+            try { $fpSessAfter = Get-Fingerprint $sessionPath } catch { $fpSessAfter = "unreadable" }
+            if ($fpSessAfter -cne $fpSessBefore) { $sessChanged = $true }
+        }
+
+        if ($snapChanged) {
+            # the snapshot is the reference of the check: a changed one is not trusted, so nothing is compared with it
+            Write-Output "[ANTIGRAVITY_VERIFY_ERROR] The snapshot changed during the run; verification was not performed."
+            $verifyCode = 1
+        } else {
+            & powershell -NoProfile -ExecutionPolicy Bypass -File $verify check -Repo $root -Snapshot $snapshot
+            $verifyCode = $LASTEXITCODE
+        }
 
         # Failure ordering precedence (most severe first):
         #   1. session write failure -> exit 4, reporting the wrapper/verify codes too
         #   2. verify (check) failure -> its own exit code
         #   3. wrapper failure -> its own exit code
         #   4. success -> exit 0
+        # A session is not updated when the snapshot or the session file changed during the run: the snapshot is the
+        # reference of every later round, so a session on a changed snapshot must not go on, and a session file that
+        # agy wrote is not written over.
         $sessionWriteFailed = $false
+        $sessionFailReason = "the session file could not be written"
         if ($Session) {
-            $finalDirty = Get-DirtyPaths
-            $ownedSet = New-Object Collections.Generic.HashSet[string]([StringComparer]::OrdinalIgnoreCase)
-            foreach ($p in $owned) { [void]$ownedSet.Add($p) }
-            foreach ($p in $finalDirty) { [void]$ownedSet.Add($p) }
-            $newOwned = @($ownedSet | Sort-Object)
-            try {
-                Write-Session $sessionPath $snapshot $round $newOwned
-                Write-Output "[ANTIGRAVITY_SESSION] round=$round owned=$($newOwned.Count) path=$sessionPath"
-                [Console]::Error.WriteLine("ANTIGRAVITY: owned=$(Join-Display $newOwned)")
-            } catch { $sessionWriteFailed = $true }
+            if ($snapChanged) { $sessionWriteFailed = $true; $sessionFailReason = "the snapshot changed during the run" }
+            elseif ($sessChanged) { $sessionWriteFailed = $true; $sessionFailReason = "the session file changed during the run" }
+            else {
+                $finalDirty = $null
+                try { $finalDirty = @(Get-DirtyPaths -Throw) } catch { $sessionWriteFailed = $true; $sessionFailReason = "Could not read Git status." }
+                if (-not $sessionWriteFailed) { $newOwned = @(Get-SortedUnique @($owned + $finalDirty)) }
+                if (-not $sessionWriteFailed) { try {
+                    Write-Session $sessionPath $snapshot $snapSha $round $newOwned
+                    Write-Output "[ANTIGRAVITY_SESSION] round=$round owned=$($newOwned.Count) path=$sessionPath"
+                    [Console]::Error.WriteLine("ANTIGRAVITY: owned=$(Join-Display $newOwned)")
+                } catch { $sessionWriteFailed = $true } }
+            }
         }
 
         if ($sessionWriteFailed) {
-            [Console]::Error.WriteLine("[ANTIGRAVITY_IMPLEMENT_ERROR] Could not update session file $sessionPath (wrapper_exit=$code verify_exit=$verifyCode)")
+            [Console]::Error.WriteLine("[ANTIGRAVITY_IMPLEMENT_ERROR] Could not update session file $sessionPath (wrapper_exit=$code verify_exit=$verifyCode): $sessionFailReason")
             exit 4
         }
         if ($verifyCode -ne 0) { Fail $verifyCode "Post-execution verification failed. Changes were not rolled back." }

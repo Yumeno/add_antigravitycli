@@ -700,5 +700,349 @@ exit `$LASTEXITCODE
     $o=& powershell -NoProfile -ExecutionPolicy Bypass -File $Script -SpecFile $Spec -Repo $gr 2>&1
     if($LASTEXITCODE-ne 0-or($o|Out-String)-match'ANTIGRAVITY_GIT_CONFIG_CHANGED'){throw "unchanged run failed: $LASTEXITCODE`n$($o|Out-String)"}
 
+
+    # --- issue #46: session hardening ---------------------------------------------------------------------------------
+    # Checks around the run (snapshot / session file fingerprints), the snapshot checksum between rounds, -CloseSession,
+    # the lock, Write-Session, the status options. Every case uses a fresh repository and a fresh session path.
+    $s46n=0
+    $env:FAKE_MODE="success"
+    Remove-Item Env:FAKE_WRITE_FILE,Env:FAKE_WRITE_CONTENT,Env:FAKE_LINK,Env:FAKE_MKDIR,Env:FAKE_RMDIR -ErrorAction SilentlyContinue
+    function S46-Pass([string]$Name) { $script:s46n++; Write-Host "PASS: $Name" }
+    function S46-Flat([string]$T) { return ($T -replace '\s+','') }
+    function S46-Has([string]$Text,[string]$Needle,[string]$What) { if(-not (S46-Flat $Text).Contains((S46-Flat $Needle))){ throw "$What : missing '$Needle'`n$Text" } }
+    function S46-Absent([string]$Text,[string]$Needle,[string]$What) { if((S46-Flat $Text).Contains((S46-Flat $Needle))){ throw "$What : unexpected '$Needle'`n$Text" } }
+    function S46-Exit($R,[int]$Code,[string]$What) { if($R.Code -ne $Code){ throw "$What : expected exit $Code, got $($R.Code)`n$($R.Text)" } }
+    function S46-Case { return @{ Repo=(New-GuardRepo); Sess=(Join-Path $Root ("s46_"+[guid]::NewGuid().ToString("N").Substring(0,8)+".json")) } }
+    function S46-Run([string]$R,[string[]]$Extra=@(),[hashtable]$EnvSet=@{}) {
+        $saved=@{}
+        foreach($k in $EnvSet.Keys){ $saved[$k]=[Environment]::GetEnvironmentVariable($k); [Environment]::SetEnvironmentVariable($k,[string]$EnvSet[$k]) }
+        Remove-Item -LiteralPath $env:FAKE_ARGS -Force -ErrorAction SilentlyContinue
+        try {
+            $o=& powershell -NoProfile -ExecutionPolicy Bypass -File $Script -SpecFile $Spec -Repo $R @Extra 2>&1
+            $code=$LASTEXITCODE
+        } finally { foreach($k in $saved.Keys){ [Environment]::SetEnvironmentVariable($k,$saved[$k]) } }
+        return @{ Code=$code; Text=($o|Out-String); AgyRan=(Test-Path -LiteralPath $env:FAKE_ARGS) }
+    }
+    function S46-Round($C,[hashtable]$EnvSet=@{},[string[]]$Extra=@()) { return (S46-Run $C.Repo (@("-Session",$C.Sess)+$Extra) $EnvSet) }
+    function S46-Close($C,[string]$R="") {
+        if(-not $R){ $R=$C.Repo }
+        Remove-Item -LiteralPath $env:FAKE_ARGS -Force -ErrorAction SilentlyContinue
+        $o=& powershell -NoProfile -ExecutionPolicy Bypass -File $Script -Repo $R -Session $C.Sess -CloseSession 2>&1
+        return @{ Code=$LASTEXITCODE; Text=($o|Out-String); AgyRan=(Test-Path -LiteralPath $env:FAKE_ARGS) }
+    }
+    function S46-NoLock($C,[string]$What) { if(Test-Path -LiteralPath "$($C.Sess).lock"){ throw "$What : the session lock was left behind" } }
+    function S46-NoStrays($C,[string]$What) {
+        foreach($f in @(Get-ChildItem -LiteralPath $Root -Force -Filter ((Split-Path -Leaf $C.Sess)+".*"))){
+            # (a Windows wildcard "name.*" also matches "name" itself)
+            if(@($C.Sess,"$($C.Sess).snapshot","$($C.Sess).lock") -notcontains $f.FullName){ throw "$What : stray file $($f.FullName)" }
+        }
+    }
+    # what a failed run must not change: the session file and the sidecar (a directory or a missing file count as states too)
+    function S46-State($C) {
+        $t=[IO.File]::ReadAllText($C.Sess); $sc="$($C.Sess).snapshot"
+        if([IO.File]::Exists($sc)){ $t+="`n#sidecar:"+[IO.File]::ReadAllText($sc) } elseif([IO.Directory]::Exists($sc)){ $t+="`n#sidecar:<dir>" } else { $t+="`n#sidecar:<missing>" }
+        return $t
+    }
+    function S46-Mutate($C,[scriptblock]$Fn) {
+        $obj=Get-Content -LiteralPath $C.Sess -Raw -Encoding UTF8 | ConvertFrom-Json
+        & $Fn $obj
+        [IO.File]::WriteAllText($C.Sess,($obj|ConvertTo-Json -Depth 8),(New-Object Text.UTF8Encoding($false)))
+    }
+    function S46-Json($C) { return (Get-Content -LiteralPath $C.Sess -Raw -Encoding UTF8 | ConvertFrom-Json) }
+
+    # 1. the check before the verification (plain runs and sessions)
+    $tdir=Join-Path $Root "s46plain"; New-Item -ItemType Directory -Path $tdir -Force|Out-Null
+    $c=S46-Case
+    $r=S46-Run $c.Repo @() @{TEMP=$tdir; FAKE_WRITE_FILE=(Join-Path $c.Repo "new.txt")}
+    S46-Exit $r 0 "plain default run"
+    S46-Has $r.Text "### git status" "plain default run"; S46-Absent $r.Text "snapshot changed" "plain default run"; S46-Absent $r.Text "ANTIGRAVITY_SESSION" "plain default run"
+    if(-not (Test-Path -LiteralPath (Join-Path $c.Repo "new.txt"))){ throw "plain default run: agy did not run" }
+    if(@(Get-ChildItem -LiteralPath $tdir -Force).Count){ throw "plain default run: temporary files left behind: $((Get-ChildItem -LiteralPath $tdir -Force).Name -join ',')" }
+    S46-Pass "plain run: the default path is unchanged and leaves no temporary file"
+
+    $c=S46-Case
+    $r=S46-Run $c.Repo @() @{TEMP=$tdir; FAKE_CLOBBER_DIR=$tdir; FAKE_CLOBBER_FILTER="antigravity-verify-*.json"}
+    S46-Exit $r 1 "plain snapshot changed"
+    S46-Has $r.Text "[ANTIGRAVITY_VERIFY_ERROR] The snapshot changed during the run; verification was not performed." "plain snapshot changed"
+    S46-Absent $r.Text "### git status" "plain snapshot changed"
+    if(@(Get-ChildItem -LiteralPath $tdir -Force).Count){ throw "plain snapshot changed: temporary files left behind" }
+    S46-Pass "plain run: a snapshot rewritten during the run is not used (exit 1, no check)"
+
+    $c=S46-Case
+    $r=S46-Round $c @{FAKE_WRITE_FILE="$($c.Sess).snapshot"}
+    S46-Exit $r 4 "snapshot changed, new session"
+    S46-Has $r.Text "[ANTIGRAVITY_VERIFY_ERROR] The snapshot changed during the run" "snapshot changed, new session"
+    S46-Has $r.Text "Could not update session file" "snapshot changed, new session"; S46-Has $r.Text "the snapshot changed during the run" "snapshot changed, new session"
+    S46-Absent $r.Text "### git status" "snapshot changed, new session"; S46-Absent $r.Text "ANTIGRAVITY_SESSION] round=" "snapshot changed, new session"
+    $j=S46-Json $c
+    if($j.round -ne 1 -or @($j.owned).Count){ throw "snapshot changed, new session: the session was updated: $($j|ConvertTo-Json)" }
+    S46-NoLock $c "snapshot changed, new session"; S46-NoStrays $c "snapshot changed, new session"
+    S46-Pass "session round 1: a snapshot rewritten during the run (exit 4, no check, session not updated)"
+
+    $c=S46-Case
+    $r=S46-Round $c; S46-Exit $r 0 "snapshot changed, continuation: round 1"
+    $before=S46-State $c
+    $r=S46-Round $c @{FAKE_WRITE_FILE="$($c.Sess).snapshot"; FAKE_WRITE_CONTENT="changed"}
+    S46-Exit $r 4 "snapshot changed, continuation"
+    S46-Has $r.Text "the snapshot changed during the run" "snapshot changed, continuation"; S46-Absent $r.Text "ANTIGRAVITY_SESSION] round=" "snapshot changed, continuation"; S46-Absent $r.Text "### git status" "snapshot changed, continuation"
+    if([IO.File]::ReadAllText($c.Sess) -cne $before.Substring(0,$before.IndexOf("`n#sidecar:"))){ throw "snapshot changed, continuation: the session file was written" }
+    S46-NoLock $c "snapshot changed, continuation"
+    S46-Pass "session continuation: a snapshot rewritten during the run (exit 4, session not updated)"
+
+    $c=S46-Case
+    $r=S46-Round $c; S46-Exit $r 0 "session file changed: round 1"
+    $r=S46-Round $c @{FAKE_WRITE_FILE=$c.Sess}
+    S46-Exit $r 4 "session file changed"
+    S46-Has $r.Text "### git status" "session file changed (the check still runs)"
+    S46-Has $r.Text "Could not update session file" "session file changed"; S46-Has $r.Text "the session file changed during the run" "session file changed"
+    S46-Absent $r.Text "ANTIGRAVITY_SESSION] round=" "session file changed"
+    if([IO.File]::ReadAllText($c.Sess) -cne "fake change"){ throw "session file changed: the file agy wrote was written over" }
+    S46-NoLock $c "session file changed"; S46-NoStrays $c "session file changed"
+    S46-Pass "session: a session file rewritten during the run is not written over (check runs, exit 4)"
+
+    $c=S46-Case
+    $r=S46-Round $c; S46-Exit $r 0 "session file replaced by a directory: round 1"
+    $r=S46-Round $c @{FAKE_DIRREP=$c.Sess}
+    S46-Exit $r 4 "session file replaced by a directory"
+    S46-Absent $r.Text "ANTIGRAVITY_SESSION] round=" "session file replaced by a directory"
+    if(-not [IO.Directory]::Exists($c.Sess) -or @(Get-ChildItem -LiteralPath $c.Sess -Force).Count){ throw "session file replaced by a directory: something was put into it" }
+    S46-NoLock $c "session file replaced by a directory"; S46-NoStrays $c "session file replaced by a directory"
+    S46-Pass "session: a session file replaced by a directory is left alone (exit 4)"
+
+    # 2. the lock: removed only when it still holds exactly what this run wrote
+    $c=S46-Case
+    $r=S46-Round $c; S46-Exit $r 0 "lock removed normally"; S46-Absent $r.Text "session lock" "lock removed normally"; S46-NoLock $c "lock removed normally"
+    S46-Pass "lock: removed after a normal run"
+    $c=S46-Case
+    $r=S46-Round $c @{FAKE_WRITE_FILE="$($c.Sess).lock"}
+    S46-Exit $r 0 "lock replaced"; S46-Has $r.Text "session lock was changed" "lock replaced"
+    if(-not (Test-Path -LiteralPath "$($c.Sess).lock") -or [IO.File]::ReadAllText("$($c.Sess).lock") -cne "fake change"){ throw "lock replaced: the lock of somebody else was removed or changed" }
+    S46-Pass "lock: a lock replaced during the run is left in place with a warning"
+    $c=S46-Case
+    $r=S46-Round $c @{FAKE_APPEND_FILE="$($c.Sess).lock"}
+    S46-Exit $r 0 "lock extra content"; S46-Has $r.Text "session lock was changed" "lock extra content"
+    if(-not (Test-Path -LiteralPath "$($c.Sess).lock") -or @([IO.File]::ReadAllLines("$($c.Sess).lock")).Count -ne 2){ throw "lock extra content: the changed lock was removed" }
+    S46-Pass "lock: a lock with extra content is left in place"
+    $c=S46-Case
+    $r=S46-Round $c; S46-Exit $r 0 "lock blocks close: round 1"
+    [IO.File]::WriteAllText("$($c.Sess).lock","pid=1 time=t token=zzz`n")
+    $r=S46-Close $c
+    S46-Exit $r 1 "lock blocks close"; S46-Has $r.Text "locked" "lock blocks close"; S46-Has $r.Text "token=zzz" "lock blocks close"
+    if(-not (Test-Path -LiteralPath $c.Sess) -or -not (Test-Path -LiteralPath "$($c.Sess).snapshot")){ throw "lock blocks close: files were removed" }
+    if([IO.File]::ReadAllText("$($c.Sess).lock") -cne "pid=1 time=t token=zzz`n"){ throw "lock blocks close: the lock was changed" }
+    S46-Pass "lock: a lock of another run blocks -CloseSession and is kept"
+
+    # 3. snapshot_sha256: recorded in round 1, kept by every round
+    $c=S46-Case
+    $r=S46-Round $c; S46-Exit $r 0 "sha recorded"
+    $want=(Get-FileHash -LiteralPath "$($c.Sess).snapshot" -Algorithm SHA256).Hash.ToLowerInvariant()
+    $j=S46-Json $c
+    if($j.snapshot_sha256 -cne $want -or $j.version -ne 1){ throw "sha recorded: $($j|ConvertTo-Json)" }
+    $r=S46-Round $c @{FAKE_WRITE_FILE=(Join-Path $c.Repo "second.txt")}; S46-Exit $r 0 "sha recorded: round 2"
+    $j=S46-Json $c
+    if($j.snapshot_sha256 -cne $want -or $j.round -ne 2){ throw "sha kept: $($j|ConvertTo-Json)" }
+    S46-Pass "session: snapshot_sha256 is recorded in round 1 and kept by round 2 (version stays 1)"
+
+    # 4. a continuation and -CloseSession refuse an invalid session / a sidecar that is not the recorded one
+    $mut=[ordered]@{
+        "no snapshot_sha256"=@("no snapshot_sha256 field",{param($C) S46-Mutate $C {param($o) [void]$o.PSObject.Properties.Remove("snapshot_sha256")}})
+        "malformed snapshot_sha256"=@("not a sha256 value",{param($C) S46-Mutate $C {param($o) $o.snapshot_sha256="XYZ"}})
+        "upper-case snapshot_sha256"=@("not a sha256 value",{param($C) S46-Mutate $C {param($o) $o.snapshot_sha256=("A"*64)}})
+        "numeric snapshot_sha256"=@("not a sha256 value",{param($C) S46-Mutate $C {param($o) $o.snapshot_sha256=12345}})
+        "sidecar replaced by another file"=@("does not match the checksum",{param($C) [IO.File]::WriteAllText("$($C.Sess).snapshot","another regular file`n")})
+        "sidecar replaced by a directory"=@("not a regular file",{param($C) Remove-Item -LiteralPath "$($C.Sess).snapshot" -Force; New-Item -ItemType Directory -Path "$($C.Sess).snapshot"|Out-Null})
+        "owned entry with a traversal"=@("Session file is invalid",{param($C) S46-Mutate $C {param($o) $o.owned=@("../x")}})
+    }
+    foreach($name in $mut.Keys){
+        foreach($mode in @("continue","close")){
+            $c=S46-Case
+            $r=S46-Round $c; S46-Exit $r 0 "$name ($mode): round 1"
+            & $mut[$name][1] $c
+            $before=S46-State $c
+            if($mode -eq "close"){ $r=S46-Close $c } else { $r=S46-Round $c }
+            S46-Exit $r 1 "$name ($mode)"; S46-Has $r.Text $mut[$name][0] "$name ($mode)"
+            if($r.AgyRan){ throw "$name ($mode): agy was started" }
+            S46-Absent $r.Text "closed path=" "$name ($mode)"
+            if((S46-State $c) -cne $before){ throw "$name ($mode): a file was changed or removed" }
+            S46-NoLock $c "$name ($mode)"
+            if($name -eq "no snapshot_sha256"){ S46-Has $r.Text "older version" "$name ($mode)"; S46-Has $r.Text "by hand" "$name ($mode)" }
+            if($name -eq "sidecar replaced by another file" -and $mode -eq "close"){ S46-Has $r.Text "by hand" "$name ($mode)" }
+            S46-Pass "$mode refuses: $name"
+        }
+    }
+    $c=S46-Case
+    $r=S46-Round $c; S46-Exit $r 0 "sidecar missing: round 1"
+    Remove-Item -LiteralPath "$($c.Sess).snapshot" -Force
+    $r=S46-Round $c; S46-Exit $r 1 "sidecar missing, continuation"; S46-Has $r.Text "Session snapshot not found" "sidecar missing, continuation"
+    if($r.AgyRan){ throw "sidecar missing: agy was started" }
+    S46-Pass "continue refuses: sidecar missing"
+
+    # 5. -CloseSession
+    $c=S46-Case
+    $r=S46-Round $c; S46-Exit $r 0 "close ok: round 1"
+    $r=S46-Round $c @{FAKE_WRITE_FILE=(Join-Path $c.Repo "second.txt")}; S46-Exit $r 0 "close ok: round 2"
+    $r=S46-Close $c
+    S46-Exit $r 0 "close ok"; S46-Has $r.Text "[ANTIGRAVITY_SESSION] closed path=$($c.Sess)" "close ok"
+    if((Test-Path -LiteralPath $c.Sess) -or (Test-Path -LiteralPath "$($c.Sess).snapshot")){ throw "close ok: files still there" }
+    S46-NoLock $c "close ok"
+    S46-Pass "close: removes the sidecar and the session file when the sidecar matches"
+    $c=S46-Case
+    $r=S46-Round $c; S46-Exit $r 0 "close, sidecar missing: round 1"
+    Remove-Item -LiteralPath "$($c.Sess).snapshot" -Force
+    $r=S46-Close $c
+    S46-Exit $r 0 "close, sidecar missing"; S46-Has $r.Text "already missing" "close, sidecar missing"; S46-Has $r.Text "[ANTIGRAVITY_SESSION] closed" "close, sidecar missing"
+    if((Test-Path -LiteralPath $c.Sess) -or (Test-Path -LiteralPath "$($c.Sess).snapshot")){ throw "close, sidecar missing: files still there" }
+    S46-Pass "close: a missing sidecar is reported and the session is closed"
+    $c=S46-Case
+    [IO.File]::WriteAllText($c.Sess,"hello`n"); [IO.File]::WriteAllText("$($c.Sess).snapshot","snap`n")
+    $r=S46-Close $c
+    S46-Exit $r 1 "close, not a session"; S46-Has $r.Text "Session file is invalid" "close, not a session"
+    if([IO.File]::ReadAllText($c.Sess) -cne "hello`n" -or [IO.File]::ReadAllText("$($c.Sess).snapshot") -cne "snap`n"){ throw "close, not a session: files were removed" }
+    S46-NoLock $c "close, not a session"
+    S46-Pass "close: a file that is not a session is never removed"
+    $c=S46-Case
+    $r=S46-Round $c; S46-Exit $r 0 "close, unknown field: round 1"
+    S46-Mutate $c {param($o) $o|Add-Member -NotePropertyName foo -NotePropertyValue bar}
+    $r=S46-Close $c
+    S46-Exit $r 1 "close, unknown field"; S46-Has $r.Text "unknown field" "close, unknown field"
+    if(-not (Test-Path -LiteralPath $c.Sess) -or -not (Test-Path -LiteralPath "$($c.Sess).snapshot")){ throw "close, unknown field: files were removed" }
+    S46-Pass "close: a session with an unknown field is not removed"
+    $c=S46-Case; $c2=S46-Case
+    $r=S46-Round $c; S46-Exit $r 0 "close, other repository: round 1"
+    $r=S46-Close $c $c2.Repo
+    S46-Exit $r 1 "close, other repository"; S46-Has $r.Text "different repository" "close, other repository"
+    if(-not (Test-Path -LiteralPath $c.Sess) -or -not (Test-Path -LiteralPath "$($c.Sess).snapshot")){ throw "close, other repository: files were removed" }
+    S46-Pass "close: a session of another repository is not removed"
+    if($canFileLink){
+        # the session path is a link to a valid session file kept elsewhere: neither close nor a continuation uses it
+        foreach($mode in @("continue","close")){
+            $c=S46-Case
+            $r=S46-Round $c; S46-Exit $r 0 "session file is a link ($mode): round 1"
+            $moved="$($c.Sess).moved"; Move-Item -LiteralPath $c.Sess -Destination $moved
+            if(-not (New-TestFileLink $c.Sess $moved)){ throw "could not create the session link" }
+            $movedBefore=[IO.File]::ReadAllText($moved); $snapBefore=[IO.File]::ReadAllText("$($c.Sess).snapshot")
+            if($mode -eq "close"){ $r=S46-Close $c } else { $r=S46-Round $c }
+            S46-Exit $r 1 "session file is a link ($mode)"; S46-Has $r.Text "Session file must not be a link" "session file is a link ($mode)"
+            if($r.AgyRan){ throw "session file is a link ($mode): agy was started" }
+            if(-not ((Get-Item -LiteralPath $c.Sess -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)){ throw "session file is a link ($mode): the link was removed" }
+            if([IO.File]::ReadAllText($moved) -cne $movedBefore -or [IO.File]::ReadAllText("$($c.Sess).snapshot") -cne $snapBefore){ throw "session file is a link ($mode): a file was changed or removed" }
+            S46-NoLock $c "session file is a link ($mode)"
+            Remove-Item -LiteralPath $c.Sess -Force
+            S46-Pass "$mode refuses: the session file is a link"
+        }
+    } else { Write-Host "SKIP: session file link test: cannot create symbolic links here" }
+
+    # 6. git status options: --ignore-submodules=none, --untracked-files=all, exact (case-sensitive) owned paths
+    function S46-AddSubmodule($R) {
+        $src=Join-Path $Root ("s46subsrc"+[guid]::NewGuid().ToString("N").Substring(0,6)); New-Item -ItemType Directory -Path $src|Out-Null
+        & git -C $src init -q
+        & git -C $src config user.email test@example.com; & git -C $src config user.name Test; & git -C $src config core.autocrlf false
+        [IO.File]::WriteAllText((Join-Path $src "f.txt"),"one`n")
+        & git -C $src add f.txt; & git -C $src commit -qm one
+        & git -C $R -c protocol.file.allow=always submodule add -q $src sub 2>$null | Out-Null
+        if($LASTEXITCODE -ne 0){ return $false }
+        & git -C $R commit -qm sub 2>$null | Out-Null
+        if($LASTEXITCODE -ne 0){ return $false }
+        & git -C $R config diff.ignoreSubmodules all
+        return $true
+    }
+    function S46-DirtySubmodule($R) {
+        [IO.File]::AppendAllText((Join-Path $R "sub\f.txt"),"two`n")
+        $hidden=@(& git -C $R status --porcelain -- sub); $shown=@(& git -C $R status --porcelain --ignore-submodules=none -- sub)
+        return ($hidden.Count -eq 0 -and $shown.Count -gt 0)
+    }
+    $c=S46-Case
+    if(-not (S46-AddSubmodule $c.Repo) -or -not (S46-DirtySubmodule $c.Repo)){ Write-Host "SKIP: cannot build the submodule test repository (plain run)" }
+    else {
+        $r=S46-Run $c.Repo
+        S46-Exit $r 1 "dirty submodule, plain run"; S46-Has $r.Text "not clean" "dirty submodule, plain run"
+        if($r.AgyRan){ throw "dirty submodule, plain run: agy was started" }
+        $r=S46-Round $c
+        S46-Exit $r 1 "dirty submodule, new session"; S46-Has $r.Text "not clean" "dirty submodule, new session"
+        if($r.AgyRan -or (Test-Path -LiteralPath $c.Sess)){ throw "dirty submodule, new session: agy was started or a session was created" }
+        S46-Pass "a dirty submodule hidden by diff.ignoreSubmodules stops a plain run and a new session"
+    }
+    $c=S46-Case
+    if(-not (S46-AddSubmodule $c.Repo)){ Write-Host "SKIP: cannot build the submodule test repository (session)" }
+    else {
+        $r=S46-Round $c; S46-Exit $r 0 "dirty submodule outside the session: round 1"
+        if(-not (S46-DirtySubmodule $c.Repo)){ Write-Host "SKIP: the submodule change is not hidden by the default status" }
+        else {
+            $r=S46-Round $c
+            S46-Exit $r 1 "dirty submodule outside the session"; S46-Has $r.Text "outside this delegation session: sub" "dirty submodule outside the session"
+            if($r.AgyRan){ throw "dirty submodule outside the session: agy was started" }
+            S46-NoLock $c "dirty submodule outside the session"
+            S46-Pass "a dirty submodule hidden by diff.ignoreSubmodules is outside the session"
+        }
+    }
+    $c=S46-Case
+    & git -C $c.Repo config status.showUntrackedFiles no
+    [IO.File]::WriteAllText((Join-Path $c.Repo "untracked.txt"),"x`n")
+    if(@(& git -C $c.Repo status --porcelain).Count){ Write-Host "SKIP: showUntrackedFiles=no does not hide the file here" }
+    else {
+        $r=S46-Run $c.Repo; S46-Exit $r 1 "untracked hidden, plain run"; S46-Has $r.Text "not clean" "untracked hidden, plain run"
+        $r=S46-Round $c; S46-Exit $r 1 "untracked hidden, new session"; S46-Has $r.Text "not clean" "untracked hidden, new session"
+        if($r.AgyRan -or (Test-Path -LiteralPath $c.Sess)){ throw "untracked hidden, new session: agy was started or a session was created" }
+        S46-Pass "status.showUntrackedFiles=no does not hide an untracked file from the clean-tree check"
+    }
+    $c=S46-Case
+    $r=S46-Round $c @{FAKE_WRITE_FILE=(Join-Path $c.Repo "Case.txt")}; S46-Exit $r 0 "owned paths are exact: round 1"
+    Move-Item -LiteralPath (Join-Path $c.Repo "Case.txt") -Destination (Join-Path $c.Repo "case_tmp.txt")
+    Move-Item -LiteralPath (Join-Path $c.Repo "case_tmp.txt") -Destination (Join-Path $c.Repo "case.txt")
+    $names=@(Get-ChildItem -LiteralPath $c.Repo -Force -Filter "case.txt").Name
+    if($names -cne "case.txt"){ Write-Host "SKIP: the file system did not keep the new case of the name ($names)" }
+    else {
+        $r=S46-Round $c
+        S46-Exit $r 1 "owned paths are exact"; S46-Has $r.Text "outside this delegation session" "owned paths are exact"; S46-Has $r.Text "case.txt" "owned paths are exact"
+        if($r.AgyRan){ throw "owned paths are exact: agy was started" }
+        S46-Pass "owned paths are compared exactly (Case.txt does not cover case.txt)"
+    }
+
+    # 7. Write-Session on its own (the function definitions are read from the script)
+    $ast=[Management.Automation.Language.Parser]::ParseFile($Script,[ref]$null,[ref]$null)
+    $defs=@($ast.FindAll({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and (@("Test-ReparsePoint","Write-Session") -contains $n.Name)},$true))
+    if($defs.Count -ne 2){ throw "Write-Session unit tests: functions not found" }
+    Invoke-Expression (($defs|ForEach-Object{$_.Extent.Text}) -join "`n")
+    $sha="a"*64
+    $d=Join-Path $Root "s46sw"; Remove-Item -LiteralPath $d -Recurse -Force -ErrorAction SilentlyContinue; New-Item -ItemType Directory -Path $d|Out-Null
+    $dest=Join-Path $d "dest"; [IO.File]::WriteAllText($dest,"")
+    Write-Session $dest (Join-Path $d "dest.snapshot") $sha 3 @("a.txt","b c.txt")
+    $t=Get-Content -LiteralPath $dest -Raw -Encoding UTF8 | ConvertFrom-Json
+    if($t.round -ne 3 -or $t.snapshot_sha256 -cne $sha -or @($t.owned).Count -ne 2 -or $t.version -ne 1){ throw "Write-Session ok: $($t|ConvertTo-Json)" }
+    if(@(Get-ChildItem -LiteralPath $d -Force).Count -ne 1){ throw "Write-Session ok: stray files: $((Get-ChildItem -LiteralPath $d -Force).Name -join ',')" }
+    Write-Session $dest (Join-Path $d "dest.snapshot") $sha 4 @()
+    if((Get-Content -LiteralPath $dest -Raw -Encoding UTF8 | ConvertFrom-Json).round -ne 4 -or @(Get-ChildItem -LiteralPath $d -Force).Count -ne 1){ throw "Write-Session replaces an existing file" }
+    $threw=$false; try { Write-Session $dest (Join-Path $d "dest.snapshot") "XYZ" 5 @() } catch { $threw=$true }
+    if(-not $threw -or (Get-Content -LiteralPath $dest -Raw -Encoding UTF8 | ConvertFrom-Json).round -ne 4){ throw "Write-Session: a bad checksum must fail and leave the file alone" }
+    S46-Pass "Write-Session: writes through a temporary file, replaces the file, refuses a bad checksum"
+    $dd=Join-Path $d "destdir"; New-Item -ItemType Directory -Path $dd|Out-Null
+    $threw=$false; try { Write-Session $dd (Join-Path $d "dest.snapshot") $sha 1 @("a.txt") } catch { $threw=$true }
+    if(-not $threw -or -not [IO.Directory]::Exists($dd) -or @(Get-ChildItem -LiteralPath $dd -Force).Count -or @(Get-ChildItem -LiteralPath $d -Force).Count -ne 2){ throw "Write-Session: a directory as destination must fail and stay empty" }
+    $threw=$false; try { Write-Session (Join-Path $d "absent") (Join-Path $d "dest.snapshot") $sha 1 @() } catch { $threw=$true }
+    if(-not $threw -or (Test-Path -LiteralPath (Join-Path $d "absent"))){ throw "Write-Session: a missing destination must fail" }
+    S46-Pass "Write-Session: a directory or a missing file as destination fails and leaves nothing behind"
+    if($canFileLink){
+        $real=Join-Path $d "real.txt"; [IO.File]::WriteAllText($real,"target`n")
+        $lnk=Join-Path $d "lnk.txt"
+        if(-not (New-TestFileLink $lnk $real)){ throw "could not create the test link" }
+        $threw=$false; try { Write-Session $lnk (Join-Path $d "dest.snapshot") $sha 1 @() } catch { $threw=$true }
+        if(-not $threw -or [IO.File]::ReadAllText($real) -cne "target`n" -or @(Get-ChildItem -LiteralPath $d -Force | Where-Object { $_.Name -like "lnk.txt.*" }).Count){ throw "Write-Session: a link as destination must fail and the target stay as it is" }
+        S46-Pass "Write-Session: a link as destination fails and the target is untouched"
+    } else { Write-Host "SKIP: Write-Session link test: cannot create symbolic links here" }
+
+    # 8. git status failing after agy ran is a session update failure (exit 4), not exit 1.
+    # The fake agy overwrites the index with text that is not an index, so every later "git status" fails.
+    $c=S46-Case
+    $r=S46-Round $c @{FAKE_WRITE_FILE=(Join-Path $c.Repo ".git\index"); FAKE_WRITE_CONTENT="not an index"}
+    & git -C $c.Repo status --porcelain 2>$null | Out-Null
+    if($LASTEXITCODE -eq 0){ throw "post-run status failure: the test could not make git status fail" }
+    S46-Exit $r 4 "post-run status failure"
+    S46-Has $r.Text "Could not update session file" "post-run status failure"; S46-Has $r.Text "Could not read Git status" "post-run status failure"
+    S46-Absent $r.Text "ANTIGRAVITY_SESSION] round=" "post-run status failure"
+    if(-not $r.AgyRan -or (S46-Json $c).round -ne 1){ throw "post-run status failure: agy did not run or the session was updated" }
+    S46-NoLock $c "post-run status failure"; S46-NoStrays $c "post-run status failure"
+    S46-Pass "session: git status failing after the run is a session update failure (exit 4)"
+    Write-Host "issue #46 cases: $s46n passed"
+
     Write-Host "test-implement.ps1: OK"
 } finally {$env:PATH=$oldPath;Remove-Item Env:ANTIGRAVITY_WRAPPER_CONFIG -ErrorAction SilentlyContinue;Remove-Item -LiteralPath $Root -Recurse -Force -ErrorAction SilentlyContinue}
