@@ -55,7 +55,7 @@ ps1 のみ:
 | test-implement.ps1 | Windows PowerShell 5.1 | OK。#46 のケースは 41 件。SKIP は、管理者権限が要るリンクの作成 3 件(以前からあるもの) |
 | test-skill-bundles.ps1 / sync-skill-scripts -Check | Windows PowerShell 5.1 | OK / 同期済み |
 
-Git Bash での実行は、仕様レビューを受けてエラー文を 1 か所変える前のもの。WSL と ps1 は、変えた後に流し直した。
+Git Bash での実行は、仕様レビューを受けてエラー文を 1 か所変える前のもの。WSL と ps1 は、変えた後に流し直した(Git Bash は、下の「PR を出した後の追加の確認」で流し直した)。
 
 追加したテストは、sh が 46 件(`s46_*`)、ps1 が 41 件。
 
@@ -81,4 +81,24 @@ Git Bash での実行は、仕様レビューを受けてエラー文を 1 か�
 - lock の内容を書けなかったときの経路と、指紋を取れなかったときの経路。コードを読んだだけで、テストで再現していない。
 - ps1 のセッションファイルの置き換え(`[IO.File]::Replace`)が失敗する場合と、読み取り専用のディレクトリの場合。
 - macOS、PowerShell 7。
-- 実物の agy を使った実行。テストはすべて偽 agy による。
+- 実物の agy が、実行中に snapshot やセッションファイルを書き換える場合。偽 agy のテストでは確かめた。
+
+## PR を出した後の追加の確認(2026-12-09)
+
+PR #47 のコード(7492a17)で流した。コードの変更は出なかった。
+
+| スイート | 環境 | 結果 |
+|---|---|---|
+| test-implement.sh | Git Bash(Windows 11) | 127/127。SKIP は上と同じ 3 件 |
+| test-wrapper.sh | Git Bash(Windows 11) | 84/84 |
+| test-wrapper.ps1 | Windows PowerShell 5.1 | 85 件すべて通過 |
+
+実物の agy(小さな試験用リポジトリ。`calc.py` に関数を 1 つずつ足す仕様)での通し。ps1 と sh(Git Bash)のそれぞれで行い、結果は同じだった。
+
+| 手順 | 結果 |
+|---|---|
+| 1 回目(`-Session` 付き) | 終了コード 0、`[ANTIGRAVITY_SESSION] round=1 owned=1`。セッションファイルに `snapshot_sha256` が書かれている |
+| 継続 | 終了コード 0、`round=2 owned=1` |
+| snapshot に 1 文字足して継続 | 終了コード 1。agy は起動しない |
+| snapshot に 1 文字足したまま close | 終了コード 1。セッションファイルも snapshot も残り、lock は残らない |
+| snapshot を元に戻して close | 終了コード 0。セッションファイルと snapshot が消える |
